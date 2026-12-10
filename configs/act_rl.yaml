@@ -1,0 +1,54 @@
+# ACT-RL 配置草案。数值需要按机器人、频率和任务标定后使用。
+
+model:
+  image_size: [512, 512]
+  cameras: ["front", "wrist"]
+  state_dim: 14
+  action_dim: 14
+  hidden_dim: 256
+  transformer_layers: 4
+  chunk_size: 100
+  exec_horizon: 8
+
+training:
+  control_rate: 50
+  learning_rate: 1e-4
+  weight_decay: 1e-4
+  kl_weight: 1e-4
+  steps: 200000
+  batch_size: 64
+  temporal_ensemble: true
+
+progress:
+  enabled: true
+  head_hidden: [256, 128]
+  weight: 1.0
+  bucket_count: 21
+  supervised_by: "event_annotations"
+
+rl:
+  enabled: false
+  algorithm: "chunk_ppo"
+  discount: 0.99
+  gae_lambda: 0.95
+  clip_epsilon: 0.2
+  kl_to_act: 1.0
+  value_coef: 0.5
+  entropy_coef: 0.0
+  critic_hidden: [256, 256]
+  log_std_init: -3.0
+  rollout_chunk_steps: 8
+
+reward:
+  task_success: 10.0
+  progress_bonus: 1.0
+  time_penalty: 0.01
+  acc_weight: 0.05
+  jerk_weight: 0.02
+  boundary_weight: 0.1
+  force_limit: 60.0
+
+long_horizon:
+  use_progress_switch: true
+  progress_switch_threshold: 0.95
+  subtask_timeout_seconds: 120

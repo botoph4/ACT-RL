@@ -1,0 +1,45 @@
+# RECAP + GRPO extension for the existing ACT-RL chunk MDP.
+# Values are starting points, not validated robot-specific hyperparameters.
+
+base_act_rl: configs/act_rl.yaml
+
+recap:
+  enabled: true
+  value_lr: 3.0e-4
+  critic_hidden: 128
+  advantage_normalize: true
+  positive_threshold: 0.25
+  negative_threshold: -0.25
+  positive_sample_weight: 1.0
+  behavior_loss_weight: 1.0
+  replay_capacity: 50000
+
+grpo:
+  enabled: true
+  group_size: 4
+  clip_epsilon: 0.2
+  actor_lr: 1.0e-5
+  updates_per_rollout: 1
+  require_snapshot_restore: true
+
+policy:
+  stochastic_head: gaussian
+  init_log_std: -5.8
+  max_deviation_from_act: 0.01
+  num_advantage_classes: 3
+  positive_advantage_class: 2
+
+rollout:
+  n_envs: 32
+  horizon_chunks: 16
+  chunk_steps: 6
+  discount: 0.995
+  gae_lambda: 0.95
+
+evaluation:
+  positive_advantage_at_deploy: true
+  compare:
+    - act_sft
+    - act_chunk_ppo
+    - act_recap
+    - act_recap_grpo

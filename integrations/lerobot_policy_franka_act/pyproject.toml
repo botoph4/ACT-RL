@@ -1,0 +1,10 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "lerobot_policy_franka_act"
+version = "0.1.0"
+description = "Clamped ACT policy plugin for the ACT-RL Franka experiment"
+requires-python = ">=3.12"
+dependencies = []

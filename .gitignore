@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+
+# Vendored MuJoCo assets and experiment outputs are local artifacts.
+assets/mujoco_menagerie/
+results*/
