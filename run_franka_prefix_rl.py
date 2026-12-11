@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -136,21 +137,30 @@ def main():
     np.random.seed(0)
     cfg = FrankaConfig()
     obs, chunks, _ = generate_franka_demos(n_episodes=120, chunk_size=CHUNK, seed=0, cfg=cfg)
-    ref = train_bc(obs, chunks, epochs=60)
+    bc_path = ROOT / "results_franka_prefix" / "bc_ref.pt"
+    if os.environ.get("ACT_RL_REUSE_BC") == "1" and bc_path.exists():
+        ref = PrefixACTVAE(obs_dim(), action_dim(), CHUNK, hidden_dim=128, num_layers=2, num_heads=4)
+        ref.load_state_dict(torch.load(bc_path, map_location="cpu"))
+        ref.eval()
+        print("loaded BC checkpoint:", bc_path)
+    else:
+        ref = train_bc(obs, chunks, epochs=60)
+        torch.save(ref.state_dict(), bc_path)
+        print("saved BC checkpoint:", bc_path)
     baseline = rollout_stats(ref.decode, cfg=cfg)
     print("baseline:", baseline)
 
-    actor = PrefixGaussianChunkActor(copy.deepcopy(ref), init_std=0.05)
+    actor = PrefixGaussianChunkActor(copy.deepcopy(ref), init_std=0.01)
     critic = Critic(obs_dim(), hidden=128)
-    opt = torch.optim.Adam(list(actor.parameters()) + list(critic.parameters()), lr=1e-4)
+    opt = torch.optim.Adam(list(actor.parameters()) + list(critic.parameters()), lr=1e-6)
     ref_mean_fn = lambda o: ref.decode(o).detach()
     gamma = 0.995 ** SUFFIX
     lam = 0.95
-    behavior_weight = 0.10
+    behavior_weight = 1.0
 
     for it in range(20):
         eps = collect_batch(actor, 4, seed_offset=6000 + it * 4, cfg=cfg)
-        obs_all, act_all, logp_all, adv_all = [], [], [], []
+        obs_all, act_all, logp_all, adv_all, ret_all = [], [], [], [], []
         prefix_all, d_all = [], []
         for rec in eps:
             n = len(rec["obs"])
@@ -167,16 +177,19 @@ def main():
                 delta = rew[t] + gamma * v_next[t] * (1 - done[t]) - v[t]
                 gae = delta + gamma * lam * (1 - done[t]) * gae
                 adv[t] = gae
+            ret = adv + v
             obs_all.append(o)
             act_all.append(torch.cat(rec["act"]))
             logp_all.append(torch.cat(rec["logp"]))
             adv_all.append(adv)
+            ret_all.append(ret)
             prefix_all.extend(rec["prefix"])
             d_all.extend(rec["d"])
         obs_b = torch.cat(obs_all)
         act_b = torch.cat(act_all)
         old_logp = torch.cat(logp_all)
         adv = torch.cat(adv_all)
+        ret = torch.cat(ret_all)
         adv = (adv - adv.mean()) / (adv.std() + 1e-8)
 
         pl = vl = bm = 0.0
@@ -189,7 +202,10 @@ def main():
             surr1 = ratio * adv[i]
             surr2 = torch.clamp(ratio, 0.8, 1.2) * adv[i]
             p = -torch.min(surr1, surr2)
-            v = (critic(obs_b[i : i + 1]) - (adv[i].detach() + critic(obs_b[i : i + 1]).detach())) ** 2
+            v_old = critic(obs_b[i : i + 1]).detach()
+            v_new = critic(obs_b[i : i + 1])
+            v_clipped = v_old + (v_new - v_old).clamp(-0.2, 0.2)
+            v = ((v_new - ret[i].detach()) ** 2 + (v_clipped - ret[i].detach()) ** 2).mean() * 0.5
             b = behavior_mse(
                 actor,
                 obs_b[i : i + 1],
