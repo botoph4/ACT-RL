@@ -159,8 +159,9 @@ def main():
     lam = 0.95
     behavior_weight = 1.0
     warmup = int(os.environ.get("ACT_RL_CRITIC_WARMUP", "10"))
+    iters = int(os.environ.get("ACT_RL_ITERS", "20"))
 
-    for it in range(20):
+    for it in range(iters):
         eps = collect_batch(actor, 4, seed_offset=6000 + it * 4, cfg=cfg)
         obs_all, act_all, logp_all, adv_all, ret_all = [], [], [], [], []
         prefix_all, d_all = [], []

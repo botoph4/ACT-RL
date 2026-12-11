@@ -175,6 +175,10 @@ Franka 上的 RL 后训练（`run_franka_prefix_rl.py`）目前仍是 WIP：短�
 成功率保持 0.813，平均步数从 117.9 降到 114.6，边界 jerk 与 BC 基本持平。这说明
 critic 收敛前不应更新 actor；后续可在预热后延长 actor 训练。
 
+但把总迭代从 20 延长到 50（预热 15 后 actor 训练 35 步）时，成功率回落到 0.625。
+说明 critic 预热解决了“立即发散”，但 actor 更新仍不够稳定；下一步需要更强的
+actor clipping、更低的 actor 学习率，或每步更多 episode，而不是简单延长迭代。
+
 ## 待接入
 
 - 把同一前缀接口接入 `run_franka_lerobot_rl.py` 的 `LeRobotChunkActor`；
