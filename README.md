@@ -78,7 +78,10 @@ ACT-RL/
   run_franka_recap_grpo.py # Franka ACT + RECAP + GRPO
   run_prefix_demo.py     # 训练时动作前缀条件的最小验证
   run_prefix_rollout.py  # 异步前缀执行 vs 同步 vs naive async
-  run_prefix_rl.py       # 前缀条件 RL 后训练循环（WIP，未调参）
+  run_prefix_rl.py       # 前缀条件 clipped PPO + GAE 后训练
+  run_prefix_sweep.py    # 行为先验权重 0.1–1.0 扫描
+  run_prefix_speed_sweep.py # 固定行为先验、扫 speed_weight
+  run_prefix_final.py    # 多种子稳定评估
   test_prefix_rl.py      # 前缀条件 RL 的数值冒烟测试
   test_recap_grpo.py     # RECAP 优势、GRPO 组更新与联合训练步测试
   test_prefix_lerobot.py # LeRobot ACT 前缀注入验证
