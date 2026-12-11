@@ -99,7 +99,12 @@ def rollout_stats(mean_fn, n_episodes=32):
     }
 
 
-def collect_batch(actor: PrefixGaussianChunkActor, n_episodes: int, seed_offset: int):
+def collect_batch(
+    actor: PrefixGaussianChunkActor,
+    n_episodes: int,
+    seed_offset: int,
+    speed_weight: float = 0.0,
+):
     """Collect decision-level rollouts grouped by episode."""
     episodes = []
     for ep in range(n_episodes):
@@ -117,12 +122,15 @@ def collect_batch(actor: PrefixGaussianChunkActor, n_episodes: int, seed_offset:
                 prefix, d = leftover, DELAY
             act, logp = actor.sample_suffix(o, prefix, d, SUFFIX)
             reward = 0.0
+            executed = 0
             for k in range(SUFFIX):
                 obs, r, done, _ = env.step(act[0, k].detach().cpu().numpy())
                 reward += r
                 steps += 1
+                executed += 1
                 if done:
                     break
+            reward -= speed_weight * executed
             leftover = act[:, -DELAY:].detach()
             recs["obs"].append(o)
             recs["act"].append(act.detach())
@@ -155,7 +163,12 @@ def run_rl(
 
     history = {"reward": [], "policy_loss": [], "value_loss": [], "behavior_mse": []}
     for it in range(iters):
-        eps = collect_batch(actor, episodes, seed_offset=seed_offset + it * episodes)
+        eps = collect_batch(
+            actor,
+            episodes,
+            seed_offset=seed_offset + it * episodes,
+            speed_weight=speed_weight,
+        )
         obs_all, act_all, logp_all, adv_all, ret_all = [], [], [], [], []
         behavior_all, prefix_all, d_all = [], [], []
         for rec in eps:

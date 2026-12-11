@@ -136,6 +136,22 @@ GAE + value baseline，并在 suffix 上计算 ratio/advantage，而不是继续
 三个种子成功率分别为 1.0 / 0.938 / 1.0，算法稳定；边界 jerk 平均降低约 28%，
 但平均步数升高。速度与平滑仍需更长时间调优，但成功率已稳定在 98% 左右。
 
+PPO 速度项扫描（behavior=0.10，2 seeds，25 iters）：
+
+| speed_weight | 成功率 | 平均步数 | 边界 jerk |
+| --- | --- | --- | --- |
+| 0.005 | **0.984** | 96.0 | **0.134** |
+| 0.008 | 0.578 | 71.5 | 0.169 |
+
+`speed_weight=0.005` 是 PPO 版本的平衡点：成功率 98.4%，边界 jerk 0.134（比 BC
+基线 0.189 低约 29%）；继续增大速度项会明显破坏成功率。最终建议：
+
+```text
+behavior_weight = 0.10
+speed_weight = 0.005
+algorithm = suffix-only clipped PPO + GAE
+```
+
 ## 待接入
 
 - 把同一前缀接口接入 `run_franka_lerobot_rl.py` 的 `LeRobotChunkActor`；

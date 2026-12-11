@@ -82,6 +82,7 @@ ACT-RL/
   run_prefix_sweep.py    # 行为先验权重 0.1–1.0 扫描
   run_prefix_speed_sweep.py # 固定行为先验、扫 speed_weight
   run_prefix_final.py    # 多种子稳定评估
+  run_prefix_pposweep.py # PPO 速度项多种子扫描
   test_prefix_rl.py      # 前缀条件 RL 的数值冒烟测试
   test_recap_grpo.py     # RECAP 优势、GRPO 组更新与联合训练步测试
   test_prefix_lerobot.py # LeRobot ACT 前缀注入验证
