@@ -153,10 +153,12 @@ def main():
     actor = PrefixGaussianChunkActor(copy.deepcopy(ref), init_std=0.01)
     critic = Critic(obs_dim(), hidden=128)
     opt = torch.optim.Adam(list(actor.parameters()) + list(critic.parameters()), lr=1e-6)
+    critic_opt = torch.optim.Adam(critic.parameters(), lr=1e-4)
     ref_mean_fn = lambda o: ref.decode(o).detach()
     gamma = 0.995 ** SUFFIX
     lam = 0.95
     behavior_weight = 1.0
+    warmup = int(os.environ.get("ACT_RL_CRITIC_WARMUP", "10"))
 
     for it in range(20):
         eps = collect_batch(actor, 4, seed_offset=6000 + it * 4, cfg=cfg)
@@ -194,6 +196,7 @@ def main():
 
         pl = vl = bm = 0.0
         cnt = 0
+        warmup_mode = it < warmup
         for i in range(obs_b.shape[0]):
             new_logp = actor.log_prob_suffix(
                 obs_b[i : i + 1], act_b[i : i + 1], prefix_all[i], d_all[i]
@@ -213,11 +216,17 @@ def main():
                 prefix_all[i],
                 d_all[i],
             )
-            loss = p + 0.5 * v + behavior_weight * b
-            opt.zero_grad()
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(list(actor.parameters()) + list(critic.parameters()), 1.0)
-            opt.step()
+            if warmup_mode:
+                critic_opt.zero_grad()
+                v.backward()
+                torch.nn.utils.clip_grad_norm_(critic.parameters(), 1.0)
+                critic_opt.step()
+            else:
+                loss = p + 0.5 * v + behavior_weight * b
+                opt.zero_grad()
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(list(actor.parameters()) + list(critic.parameters()), 1.0)
+                opt.step()
             pl += float(p.item())
             vl += float(v.item())
             bm += float(b.item())

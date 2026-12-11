@@ -171,6 +171,10 @@ Franka 上的 RL 后训练（`run_franka_prefix_rl.py`）目前仍是 WIP：短�
 需进一步校准，不能直接复用点质量环境的超参数；这不是方案机制失败，而是 RL 训练
 循环在 7 关节动作空间上需要更稳定的 critic 更新与更长的训练。
 
+加入 critic 预热（先只训练 critic 15 步、再开启 actor 更新）后，RL 不再破坏策略：
+成功率保持 0.813，平均步数从 117.9 降到 114.6，边界 jerk 与 BC 基本持平。这说明
+critic 收敛前不应更新 actor；后续可在预热后延长 actor 训练。
+
 ## 待接入
 
 - 把同一前缀接口接入 `run_franka_lerobot_rl.py` 的 `LeRobotChunkActor`；
