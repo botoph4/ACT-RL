@@ -166,6 +166,11 @@ prefix async 比 naive async 成功率更高（0.813 vs 0.750）、步数更少�
 163.1）、边界 jerk 更低（0.020 vs 0.029），说明前缀续写机制同样适用于真实 7 关节
 Franka 模型。
 
+Franka 上的 RL 后训练（`run_franka_prefix_rl.py`）目前仍是 WIP：短冒烟中 BC 基线
+成功率为 0.813，但 RL 后成功率掉到 0。原因是 value target 和逐样本 prefix 处理仍
+需进一步校准，不能直接复用点质量环境的超参数；这不是方案机制失败，而是 RL 训练
+循环在 7 关节动作空间上需要更稳定的 critic 更新与更长的训练。
+
 ## 待接入
 
 - 把同一前缀接口接入 `run_franka_lerobot_rl.py` 的 `LeRobotChunkActor`；

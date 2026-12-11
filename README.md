@@ -74,6 +74,7 @@ ACT-RL/
   run_franka_lerobot.py  # Franka + LeRobot 0.7 原生 ACT
   run_franka_lerobot_rl.py # Franka + LeRobot ACT + progress 头 + chunk-level RL
   run_franka_prefix.py   # Franka 前缀条件 ACT 的三种执行模式对比
+  run_franka_prefix_rl.py # Franka 前缀条件 RL（WIP）
   run_franka_act_rl.py     # Franka + 项目内 ACT + chunk-level PPO 对照
   run_recap_grpo.py        # 点质量环境 RECAP + GRPO 端到端入口
   run_franka_recap_grpo.py # Franka ACT + RECAP + GRPO
