@@ -34,9 +34,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--eval-episodes", type=int, default=16)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--init-std", type=float, default=0.003)
-    parser.add_argument("--max-deviation", type=float, default=0.01)
-    parser.add_argument("--actor-lr", type=float, default=1e-5)
+    parser.add_argument("--max-deviation", type=float, default=0.003)
+    parser.add_argument("--actor-lr", type=float, default=1e-6)
     parser.add_argument("--value-lr", type=float, default=3e-4)
+    parser.add_argument("--critic-warmup", type=int, default=10)
     parser.add_argument("--behavior-weight", type=float, default=1.0)
     parser.add_argument("--no-recap", action="store_true")
     parser.add_argument("--no-grpo", action="store_true")
@@ -125,14 +126,15 @@ def main() -> None:
     rollout_history: list[dict[str, float]] = []
     started = time.time()
     for iteration in range(args.iterations):
+        warmup = iteration < args.critic_warmup
         stats = trainer.train_step(
             value_epochs=1,
             recap_epochs=1,
             grpo_epochs=1,
             batch_size=256,
             group_size=args.group_size,
-            use_recap=not args.no_recap,
-            use_grpo=not args.no_grpo,
+            use_recap=(not args.no_recap) and not warmup,
+            use_grpo=(not args.no_grpo) and not warmup,
         )
         rollout_history.append(stats)
         if iteration % 5 == 0 or iteration == args.iterations - 1:
@@ -165,6 +167,7 @@ def main() -> None:
             "chunk_size": CHUNK,
             "exec_horizon": EXEC,
             "positive_advantage_class": actor.positive_advantage_class,
+            "max_deviation": args.max_deviation,
         },
         args.output / "checkpoint.pt",
     )
