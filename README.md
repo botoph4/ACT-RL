@@ -17,6 +17,7 @@
 - [Franka MuJoCo 与 LeRobot 0.7 集成](docs/franka_lerobot.md)
 - [ACT 训练时动作前缀条件（方案二）](docs/prefix_conditioning.md)
 - [RECAP + GRPO 训练扩展](docs/recap_grpo.md)
+- [技术路线总结](docs/技术路线总结.md)
 
 ## 运行
 
@@ -98,6 +99,7 @@ ACT-RL/
   results_franka_lerobot/  # LeRobot ACT 的 Franka 输出
   results_franka_lerobot_rl/ # LeRobot ACT-RL 的 Franka 输出
   results_franka_act_rl/   # 项目内 ACT-RL 的 Franka 输出
+  results_recap_grpo/      # 二维 RECAP + GRPO 输出与消融
 ```
 
 ## 关键结论
@@ -117,3 +119,6 @@ ACT-RL/
   构建 actor 后需显式重新启用梯度。
 - RECAP 与 GRPO 采用两条独立信号路径：RECAP 使用价值/优势条件消费混合质量数据，GRPO
   只对随机动作块的组内相对回报做裁剪更新。两者共享 chunk MDP 与冻结 ACT 行为先验。
+- 修复回放/价值/组采样后，二维任务上 RECAP 主要贡献速度、GRPO 主要贡献平滑；两者组合并在
+  部署时限制在 BC 均值 ±0.1，可在成功率 1.0 下把步数降低约 4.4%、每步 jerk 降低约 15%，
+  总 jerk 降低约 19%。优势条件本身在当前设置下没有额外部署收益。
