@@ -91,6 +91,7 @@ ACT-RL/
   test_prefix_lerobot.py # LeRobot ACT 前缀注入验证
   export_franka_lerobot_checkpoint.py # 导出 LeRobot 格式 checkpoint（供 lerobot-eval）
   view_franka_lerobot_rl.py # 实时 MuJoCo 查看器
+  view_franka_recap_grpo.py # Franka RECAP+GRPO MuJoCo 查看器
   integrations/
     franka_envhub/env.py   # 本地 EnvHub：把 Franka 环境接入 lerobot-eval
     lerobot_policy_franka_act/ # franka_act 策略插件（带 ±max_deviation 约束）
