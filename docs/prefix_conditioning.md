@@ -152,6 +152,20 @@ speed_weight = 0.005
 algorithm = suffix-only clipped PPO + GAE
 ```
 
+## Franka MuJoCo 迁移
+
+`run_franka_prefix.py` 在 Franka 抓取任务上复现三种执行模式：
+
+| 模式 | 成功率 | 平均步数 | 边界 jerk |
+| --- | --- | --- | --- |
+| sync | 0.813 | 126.6 | — |
+| naive async | 0.750 | 163.1 | 0.029 |
+| prefix async | **0.813** | **117.9** | **0.020** |
+
+prefix async 比 naive async 成功率更高（0.813 vs 0.750）、步数更少（117.9 vs
+163.1）、边界 jerk 更低（0.020 vs 0.029），说明前缀续写机制同样适用于真实 7 关节
+Franka 模型。
+
 ## 待接入
 
 - 把同一前缀接口接入 `run_franka_lerobot_rl.py` 的 `LeRobotChunkActor`；
