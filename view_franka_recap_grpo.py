@@ -33,7 +33,7 @@ LATENT = 8
 MAX_DEVIATION = 0.01
 
 
-def load_mean_fn(device="cpu"):
+def load_mean_fn(policy: str = "rl", device="cpu"):
     ckpt = torch.load(CHECKPOINT, map_location=device, weights_only=False)
     act = ACTVAE(obs_dim(), action_dim(), CHUNK, hidden_dim=128, latent_dim=LATENT, num_layers=2, num_heads=4)
     act.load_state_dict(ckpt["act"])
@@ -55,6 +55,8 @@ def load_mean_fn(device="cpu"):
     actor.load_state_dict(ckpt["actor"])
     actor.eval()
     positive = int(ckpt["positive_advantage_class"])
+    if policy == "baseline":
+        return reference_mean
     return lambda obs: actor.mean(obs, positive)
 
 
@@ -92,13 +94,14 @@ class OpenCVViewer:
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--policy", choices=["baseline", "rl"], default="rl")
     parser.add_argument("--episodes", type=int, default=10)
     parser.add_argument("--fps", type=float, default=20.0)
     parser.add_argument("--headless", action="store_true")
     args = parser.parse_args()
 
     torch.set_num_threads(1)
-    mean_fn = load_mean_fn()
+    mean_fn = load_mean_fn(args.policy)
     env = FrankaPickEnv(FrankaConfig(), seed=1000)
 
     viewer = None

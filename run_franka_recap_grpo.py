@@ -25,13 +25,13 @@ ROOT = Path(__file__).resolve().parent
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--demos", type=int, default=120)
-    parser.add_argument("--bc-epochs", type=int, default=40)
-    parser.add_argument("--iterations", type=int, default=20)
-    parser.add_argument("--n-envs", type=int, default=12)
+    parser.add_argument("--demos", type=int, default=300)
+    parser.add_argument("--bc-epochs", type=int, default=100)
+    parser.add_argument("--iterations", type=int, default=30)
+    parser.add_argument("--n-envs", type=int, default=24)
     parser.add_argument("--horizon", type=int, default=8)
-    parser.add_argument("--group-size", type=int, default=2)
-    parser.add_argument("--eval-episodes", type=int, default=12)
+    parser.add_argument("--group-size", type=int, default=4)
+    parser.add_argument("--eval-episodes", type=int, default=16)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--init-std", type=float, default=0.003)
     parser.add_argument("--max-deviation", type=float, default=0.01)
@@ -52,7 +52,7 @@ def main() -> None:
     args = parse_args()
     set_seed(args.seed)
     device = "cpu"
-    cfg = FrankaConfig()
+    cfg = FrankaConfig(cube_x_range=(0.56, 0.66), cube_y_range=(0.03, 0.10))
 
     print("generating Franka demonstrations...")
     started = time.time()
