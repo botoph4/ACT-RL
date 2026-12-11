@@ -30,10 +30,18 @@ def evaluate_conditioned(
     actor: AdvantageConditionedChunkActor,
     progress_head,
     *,
+    advantage_class: int | None,
     n_envs: int,
     max_steps: int,
+    reference_mean_fn=None,
+    max_deviation_to_reference: float | None = None,
 ) -> dict[str, float]:
-    """Evaluate the deployment path: positive advantage condition and mean action."""
+    """Evaluate the deployment path for one advantage condition (mean action).
+
+    ``max_deviation_to_reference`` optionally clamps the deployed mean to the
+    frozen BC mean.  Training may explore further; deployment stays near the
+    behavior that is known to succeed.
+    """
     device = next(actor.parameters()).device
     env = VectorizedEnv(n_envs, CFG, seed=123)
     jerk = np.zeros(n_envs, dtype=np.float64)
@@ -45,7 +53,13 @@ def evaluate_conditioned(
     for _ in range(max_steps // EXEC):
         obs = torch.from_numpy(env.observe()).float().to(device)
         with torch.no_grad():
-            chunk = actor.mean(obs, actor.positive_advantage_class)[:, :EXEC]
+            chunk = actor.mean(obs, advantage_class)
+            if reference_mean_fn is not None and max_deviation_to_reference is not None:
+                reference = reference_mean_fn(obs)
+                chunk = reference + (chunk - reference).clamp(
+                    -max_deviation_to_reference, max_deviation_to_reference
+                )
+            chunk = chunk[:, :EXEC]
             predicted_progress = progress_head(obs).squeeze(-1)
         true_progress = env._progress(env.pos)
         active = ~env.done
@@ -81,16 +95,19 @@ def evaluate_conditioned(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--demos", type=int, default=200)
-    parser.add_argument("--bc-epochs", type=int, default=20)
-    parser.add_argument("--iterations", type=int, default=20)
+    parser.add_argument("--demos", type=int, default=500)
+    parser.add_argument("--bc-epochs", type=int, default=40)
+    parser.add_argument("--iterations", type=int, default=50)
     parser.add_argument("--n-envs", type=int, default=32)
     parser.add_argument("--horizon", type=int, default=16)
-    parser.add_argument("--group-size", type=int, default=4)
+    parser.add_argument("--group-size", type=int, default=8)
+    parser.add_argument("--group-rollout-chunks", type=int, default=2)
     parser.add_argument("--actor-lr", type=float, default=1e-5)
-    parser.add_argument("--value-lr", type=float, default=3e-4)
+    parser.add_argument("--value-lr", type=float, default=1e-4)
     parser.add_argument("--behavior-weight", type=float, default=1.0)
-    parser.add_argument("--eval-envs", type=int, default=64)
+    parser.add_argument("--demo-advantage-class", choices=["positive", "neutral", "negative"], default="neutral")
+    parser.add_argument("--deploy-max-deviation", type=float, default=0.1)
+    parser.add_argument("--eval-envs", type=int, default=128)
     parser.add_argument("--max-steps", type=int, default=160)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--no-recap", action="store_true")
@@ -168,18 +185,26 @@ def main() -> None:
         actor_lr=args.actor_lr,
         value_lr=args.value_lr,
         behavior_loss_weight=args.behavior_weight,
-        replay_capacity=50_000,
+        replay_capacity=200_000,
     )
+    demo_class = {
+        "positive": actor.positive_advantage_class,
+        "neutral": actor.neutral_advantage_class,
+        "negative": 0,
+    }[args.demo_advantage_class]
+    demo_count = trainer.add_demonstrations(obs, chunks, advantage_class=demo_class)
+    print(f"seeded replay with {demo_count} demonstration chunks as class {demo_class}")
 
     history: list[dict[str, float]] = []
     started = time.time()
     for iteration in range(args.iterations):
         stats = trainer.train_step(
-            value_epochs=1,
+            value_epochs=4,
             recap_epochs=1,
-            grpo_epochs=1,
+            grpo_epochs=2,
             batch_size=256,
             group_size=args.group_size,
+            group_rollout_chunks=args.group_rollout_chunks,
             use_recap=not args.no_recap,
             use_grpo=not args.no_grpo,
         )
@@ -188,25 +213,75 @@ def main() -> None:
             compact = " ".join(
                 f"{key}={value:.4f}"
                 for key, value in stats.items()
-                if key in {"mean_reward", "value_loss", "recap_action_loss", "grpo_policy_loss"}
+                if key
+                in {
+                    "mean_reward",
+                    "value_loss",
+                    "recap_action_loss",
+                    "recap_behavior_loss",
+                    "grpo_policy_loss",
+                    "grpo_ratio_mean",
+                    "grpo_advantage_abs_mean",
+                    "grpo_actor_std",
+                    "grpo_grad_norm",
+                }
             )
             print(f"iteration {iteration}: {compact} ({time.time() - started:.1f}s)")
 
-    final = evaluate_conditioned(
-        actor,
-        progress_head,
-        n_envs=args.eval_envs,
-        max_steps=args.max_steps,
+    conditions = {
+        "positive": actor.positive_advantage_class,
+        "neutral": actor.neutral_advantage_class,
+        "unconditioned": None,
+    }
+
+    def eval_conditions(max_deviation):
+        return {
+            name: evaluate_conditioned(
+                actor,
+                progress_head,
+                advantage_class=advantage_class,
+                n_envs=args.eval_envs,
+                max_steps=args.max_steps,
+                reference_mean_fn=reference_mean,
+                max_deviation_to_reference=max_deviation,
+            )
+            for name, advantage_class in conditions.items()
+        }
+
+    deployed = eval_conditions(args.deploy_max_deviation)
+    unclamped = eval_conditions(None)
+    final = deployed["positive"]
+    print("RECAP+GRPO ACT deployed (positive):", final)
+    print("RECAP+GRPO ACT deployed (neutral):", deployed["neutral"])
+    print("RECAP+GRPO ACT deployed (unconditioned):", deployed["unconditioned"])
+    print("RECAP+GRPO ACT unclamped (positive):", unclamped["positive"])
+
+    checkpoint_path = args.output.parent / "checkpoint.pt"
+    torch.save(
+        {
+            "act": act.state_dict(),
+            "actor": actor.state_dict(),
+            "progress_head": progress_head.state_dict(),
+            "critic": trainer.critic.state_dict(),
+            "config": vars(args),
+        },
+        checkpoint_path,
     )
-    print("RECAP+GRPO ACT:", final)
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     metrics = {
         "device": str(device),
         "seed": args.seed,
         "config": vars(args) | {"output": str(args.output)},
+        "demos_in_replay": demo_count,
         "baseline_act": baseline,
         "recap_grpo_act": final,
+        "recap_grpo_act_deployed_positive": deployed["positive"],
+        "recap_grpo_act_deployed_neutral": deployed["neutral"],
+        "recap_grpo_act_deployed_unconditioned": deployed["unconditioned"],
+        "recap_grpo_act_unclamped_positive": unclamped["positive"],
+        "recap_grpo_act_unclamped_neutral": unclamped["neutral"],
+        "recap_grpo_act_unclamped_unconditioned": unclamped["unconditioned"],
         "act_training_final": {
             key: values[-1] for key, values in train_history.items() if values
         },

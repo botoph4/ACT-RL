@@ -30,13 +30,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--iterations", type=int, default=30)
     parser.add_argument("--n-envs", type=int, default=24)
     parser.add_argument("--horizon", type=int, default=8)
-    parser.add_argument("--group-size", type=int, default=4)
+    parser.add_argument("--group-size", type=int, default=8)
+    parser.add_argument("--group-rollout-chunks", type=int, default=2)
+    parser.add_argument("--grpo-epochs", type=int, default=2)
+    parser.add_argument("--value-epochs", type=int, default=4)
     parser.add_argument("--eval-episodes", type=int, default=16)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--init-std", type=float, default=0.003)
     parser.add_argument("--max-deviation", type=float, default=0.003)
     parser.add_argument("--actor-lr", type=float, default=1e-6)
-    parser.add_argument("--value-lr", type=float, default=3e-4)
+    parser.add_argument("--value-lr", type=float, default=1e-4)
     parser.add_argument("--critic-warmup", type=int, default=10)
     parser.add_argument("--behavior-weight", type=float, default=1.0)
     parser.add_argument("--no-recap", action="store_true")
@@ -120,19 +123,26 @@ def main() -> None:
         actor_lr=args.actor_lr,
         value_lr=args.value_lr,
         behavior_loss_weight=args.behavior_weight,
-        replay_capacity=50_000,
+        replay_capacity=200_000,
     )
+    demo_count = trainer.add_demonstrations(
+        obs,
+        chunks,
+        advantage_class=trainer.actor.neutral_advantage_class,
+    )
+    print(f"seeded replay with {demo_count} demonstration chunks")
 
     rollout_history: list[dict[str, float]] = []
     started = time.time()
     for iteration in range(args.iterations):
         warmup = iteration < args.critic_warmup
         stats = trainer.train_step(
-            value_epochs=1,
+            value_epochs=args.value_epochs,
             recap_epochs=1,
-            grpo_epochs=1,
+            grpo_epochs=args.grpo_epochs,
             batch_size=256,
             group_size=args.group_size,
+            group_rollout_chunks=args.group_rollout_chunks,
             use_recap=(not args.no_recap) and not warmup,
             use_grpo=(not args.no_grpo) and not warmup,
         )
@@ -175,6 +185,7 @@ def main() -> None:
         "device": device,
         "seed": args.seed,
         "config": vars(args) | {"output": str(args.output)},
+        "demos_in_replay": demo_count,
         "baseline_act": baseline,
         "recap_grpo_act": final,
         "act_training_final": {

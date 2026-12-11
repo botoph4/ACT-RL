@@ -18,6 +18,14 @@ Close the window (or press q / Esc) to stop.
 
 from __future__ import annotations
 
+import os
+
+# macOS bundles multiple OpenMP runtimes (torch / mujoco / cv2).  Set these
+# before importing them so a plain `mjpython ...` invocation does not abort
+# with "Initializing libomp.dylib, but found libomp.dylib already initialized".
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+
 import argparse
 import time
 
@@ -25,6 +33,8 @@ import cv2
 import mujoco
 import mujoco.viewer
 import torch
+
+torch.set_num_threads(1)
 
 from lerobot.policies.act.modeling_act import ACTPolicy
 

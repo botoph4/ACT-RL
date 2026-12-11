@@ -399,6 +399,51 @@ class RecapGRPOTrainer:
         self.replay.add_batch(batch, labels, source_id=source_id)
         return labels
 
+    def add_demonstrations(
+        self,
+        obs: np.ndarray,
+        actions: np.ndarray,
+        *,
+        advantage_class: int | None = None,
+        source_id: int = 0,
+    ) -> int:
+        """Seed the replay with expert demonstrations.
+
+        Demonstrations have no environment reward, so they are labelled by
+        default with the positive advantage class instead of running the
+        advantage classifier on missing rewards.  Actions are truncated to the
+        actor's chunk length so replay rows stay shape-compatible with
+        on-policy rollouts.
+        """
+        obs_t = torch.as_tensor(obs, dtype=torch.float32)
+        act_t = torch.as_tensor(actions, dtype=torch.float32)
+        if obs_t.ndim != 2 or act_t.ndim != 3:
+            raise ValueError(
+                "expected obs [N, obs_dim] and actions [N, chunk, action_dim]"
+            )
+        if act_t.shape[0] != obs_t.shape[0]:
+            raise ValueError("obs and actions must contain the same number of samples")
+        count = obs_t.shape[0]
+        act_t = act_t[:, : self.c]
+        label = (
+            self.actor.positive_advantage_class
+            if advantage_class is None
+            else int(advantage_class)
+        )
+        labels = torch.full((1, count), label, dtype=torch.long)
+        self.replay.add_batch(
+            {
+                "obs": obs_t.unsqueeze(0),
+                "actions": act_t.unsqueeze(0),
+                "reward": torch.zeros(1, count),
+                "next_obs": obs_t.unsqueeze(0),
+                "done": torch.zeros(1, count, dtype=torch.bool),
+            },
+            labels,
+            source_id=source_id,
+        )
+        return count
+
     def recap_update(
         self,
         *,
@@ -416,6 +461,7 @@ class RecapGRPOTrainer:
         losses: list[float] = []
         anchors: list[float] = []
         positive_fractions: list[float] = []
+        grad_norms: list[float] = []
         for _ in range(epochs):
             batch = self.replay.sample(batch_size, self.rng)
             obs = batch["obs"].to(self.device)
@@ -439,7 +485,9 @@ class RecapGRPOTrainer:
             loss = action_loss + self.behavior_loss_weight * behavior_loss
             self.actor_opt.zero_grad()
             loss.backward()
-            nn.utils.clip_grad_norm_(self.actor.parameters(), 1.0)
+            grad_norms.append(
+                float(nn.utils.clip_grad_norm_(self.actor.parameters(), 1.0).item())
+            )
             self.actor_opt.step()
             losses.append(float(loss.item()))
             anchors.append(float(behavior_loss.item()))
@@ -450,14 +498,22 @@ class RecapGRPOTrainer:
             "recap_action_loss": float(np.mean(losses)),
             "recap_behavior_loss": float(np.mean(anchors)),
             "recap_positive_fraction": float(np.mean(positive_fractions)),
+            "recap_grad_norm": float(np.mean(grad_norms)),
         }
 
-    def collect_groups(self, group_size: int = 4) -> dict[str, torch.Tensor]:
-        """Sample candidate chunks from identical environment snapshots."""
+    def collect_groups(self, group_size: int = 4, rollout_chunks: int = 1) -> dict[str, torch.Tensor]:
+        """Sample candidate chunks from identical environment snapshots.
+
+        ``rollout_chunks`` extends each candidate beyond its first chunk and
+        sums the rewards, giving GRPO a less noisy group-relative return.  Only
+        the first chunk's action/log-prob pair enters the policy-ratio update.
+        """
         if not hasattr(self.env, "snapshot") or not hasattr(self.env, "restore"):
             raise TypeError("GRPO group collection requires env.snapshot()/restore()")
         if group_size < 2:
             raise ValueError("group_size must be at least 2")
+        if rollout_chunks < 1:
+            raise ValueError("rollout_chunks must be at least 1")
 
         self.env.reset_done()
         snapshot = self.env.snapshot()
@@ -472,22 +528,34 @@ class RecapGRPOTrainer:
             for _ in range(group_size):
                 self.env.restore(snapshot)
                 obs = torch.from_numpy(base_obs_np).float().to(self.device)
-                with torch.no_grad():
-                    chunks, log_probs = self.actor.sample(
-                        obs,
-                        self.c,
-                        self.actor.positive_advantage_class,
-                    )
-                chunk_np = chunks.detach().cpu().numpy()
                 reward_sum = np.zeros(base_count, dtype=np.float32)
-                for k in range(self.c):
-                    next_obs, reward, done, _ = self.env.step(chunk_np[:, k])
-                    reward_sum += reward
-                all_actions.append(chunks.detach())
-                all_log_probs.append(log_probs.detach())
+                done_any = np.zeros(base_count, dtype=bool)
+                first_actions: torch.Tensor | None = None
+                first_log_probs: torch.Tensor | None = None
+                next_obs = base_obs_np
+                for stage in range(rollout_chunks):
+                    with torch.no_grad():
+                        chunks, log_probs = self.actor.sample(
+                            obs,
+                            self.c,
+                            self.actor.positive_advantage_class,
+                        )
+                    if stage == 0:
+                        first_actions = chunks.detach()
+                        first_log_probs = log_probs.detach()
+                    chunk_np = chunks.detach().cpu().numpy()
+                    for k in range(self.c):
+                        next_obs, reward, done, _ = self.env.step(chunk_np[:, k])
+                        reward_sum += reward
+                        done_any |= done
+                    obs = torch.from_numpy(next_obs).float().to(self.device)
+                    if np.all(done_any):
+                        break
+                all_actions.append(first_actions)
+                all_log_probs.append(first_log_probs)
                 all_rewards.append(torch.from_numpy(reward_sum).float().to(self.device))
                 all_next_obs.append(torch.from_numpy(next_obs).float().to(self.device))
-                all_done.append(torch.from_numpy(done).bool().to(self.device))
+                all_done.append(torch.from_numpy(done_any).bool().to(self.device))
         finally:
             self.env.restore(snapshot)
 
@@ -517,6 +585,9 @@ class RecapGRPOTrainer:
         losses: list[float] = []
         clipped_fractions: list[float] = []
         behavior_losses: list[float] = []
+        ratios: list[float] = []
+        advantage_abs: list[float] = []
+        grad_norms: list[float] = []
         for _ in range(epochs):
             permutation = torch.randperm(obs.shape[0], device=self.device)
             for start in range(0, obs.shape[0], batch_size):
@@ -526,6 +597,10 @@ class RecapGRPOTrainer:
                     actions[idx],
                     self.actor.positive_advantage_class,
                 )
+                with torch.no_grad():
+                    ratio = torch.exp(new_logp - old_logp[idx])
+                    ratios.append(float(ratio.mean().item()))
+                    advantage_abs.append(float(advantages[idx].abs().mean().item()))
                 policy_loss, clipped = grpo_surrogate_loss(
                     new_logp,
                     old_logp[idx],
@@ -542,7 +617,9 @@ class RecapGRPOTrainer:
                 loss = policy_loss + self.behavior_loss_weight * behavior_loss
                 self.actor_opt.zero_grad()
                 loss.backward()
-                nn.utils.clip_grad_norm_(self.actor.parameters(), 1.0)
+                grad_norms.append(
+                    float(nn.utils.clip_grad_norm_(self.actor.parameters(), 1.0).item())
+                )
                 self.actor_opt.step()
                 losses.append(float(policy_loss.item()))
                 clipped_fractions.append(float(clipped.item()))
@@ -552,6 +629,10 @@ class RecapGRPOTrainer:
             "grpo_clipped_fraction": float(np.mean(clipped_fractions)),
             "grpo_behavior_loss": float(np.mean(behavior_losses)),
             "grpo_group_reward_std": float(groups["reward"].std(dim=1).mean().item()),
+            "grpo_ratio_mean": float(np.mean(ratios)),
+            "grpo_advantage_abs_mean": float(np.mean(advantage_abs)),
+            "grpo_actor_std": float(self.actor.log_std.exp().mean().item()),
+            "grpo_grad_norm": float(np.mean(grad_norms)),
         }
 
     def train_step(
@@ -562,6 +643,7 @@ class RecapGRPOTrainer:
         grpo_epochs: int = 1,
         batch_size: int = 256,
         group_size: int = 4,
+        group_rollout_chunks: int = 1,
         use_recap: bool = True,
         use_grpo: bool = True,
     ) -> dict[str, float]:
@@ -585,7 +667,10 @@ class RecapGRPOTrainer:
         if use_recap:
             stats.update(self.recap_update(epochs=recap_epochs, batch_size=batch_size))
         if use_grpo:
-            groups = self.collect_groups(group_size=group_size)
+            groups = self.collect_groups(
+                group_size=group_size,
+                rollout_chunks=group_rollout_chunks,
+            )
             group_adv = group_relative_advantages(groups["reward"], group_size)
             group_labels = classify_advantages(group_adv)
             self.replay.add_group_batch(groups, group_labels)
