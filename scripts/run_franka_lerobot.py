@@ -33,7 +33,7 @@ from src.lerobot_act import CHUNK, EXEC, build_config, make_batch, train_bc
 
 
 ROOT = Path(__file__).resolve().parent
-RESULTS = ROOT / "results_franka_lerobot"
+RESULTS = ROOT / "results/franka/lerobot"
 RESULTS.mkdir(exist_ok=True)
 torch.set_num_threads(1)
 

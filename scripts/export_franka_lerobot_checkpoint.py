@@ -8,7 +8,7 @@ for _p in (_HERE, _ROOT):
         sys.path.insert(0, str(_p))
 """Export ACT-RL Franka checkpoints in LeRobot's loadable format.
 
-Writes two checkpoints under ``results_franka_lerobot_rl/lerobot/``:
+Writes two checkpoints under ``results/franka/lerobot_rl/lerobot/``:
 
   act_baseline/     -- frozen BC ACTPolicy (reference weights)
   act_rl_clamped/   -- final RL actor with the ±max_deviation clamp around the
@@ -40,7 +40,7 @@ from src.lerobot_act import build_config
 
 
 ROOT = Path(__file__).resolve().parent
-RESULTS = ROOT / "results_franka_lerobot_rl"
+RESULTS = ROOT / "results/franka/lerobot_rl"
 OUT = RESULTS / "lerobot"
 CKPT = RESULTS / "checkpoint.pt"
 
@@ -95,12 +95,12 @@ def main() -> None:
         "```bash\n"
         "uv run --project /path/to/lerobot-v0.7 --with mujoco \\\n"
         "  --with ./integrations/lerobot_policy_franka_act lerobot-eval \\\n"
-        "  --policy.path=results_franka_lerobot_rl/lerobot/act_rl_clamped \\\n"
+        "  --policy.path=results/franka/lerobot_rl/lerobot/act_rl_clamped \\\n"
         "  --env.type=envhub \\\n"
         "  --env.hub_path=integrations/franka_envhub \\\n"
         "  --env.use_native_batch=true --env.trust_remote_code=true \\\n"
         "  --eval.n_episodes=1 --eval.batch_size=1 --policy.device=cpu \\\n"
-        "  --output_dir=results_franka_lerobot_rl/lerobot_eval_rl\n"
+        "  --output_dir=results/franka/lerobot_rl/lerobot_eval_rl\n"
         "```\n",
         encoding="utf-8",
     )

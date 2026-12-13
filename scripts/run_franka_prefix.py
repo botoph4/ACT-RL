@@ -129,11 +129,11 @@ def main():
     }
     print(json.dumps(result, indent=2))
     try:
-        (ROOT / "results_franka_prefix" / "metrics.json").parent.mkdir(exist_ok=True)
-        (ROOT / "results_franka_prefix" / "metrics.json").write_text(
+        (ROOT / "results/franka/prefix" / "metrics.json").parent.mkdir(exist_ok=True)
+        (ROOT / "results/franka/prefix" / "metrics.json").write_text(
             json.dumps(result, indent=2, ensure_ascii=False)
         )
-        print("wrote results_franka_prefix/metrics.json")
+        print("wrote results/franka/prefix/metrics.json")
     except OSError as exc:
         print("could not write metrics.json:", exc)
 

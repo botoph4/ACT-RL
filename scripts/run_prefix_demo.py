@@ -29,7 +29,7 @@ from src.env import EnvConfig, action_dim, make_dataset, obs_dim
 
 
 ROOT = Path(__file__).resolve().parent
-RESULTS = ROOT / "results_prefix"
+RESULTS = ROOT / "results/pointmass/prefix"
 torch.set_num_threads(1)
 
 CHUNK = 8

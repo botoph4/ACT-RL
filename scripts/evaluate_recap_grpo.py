@@ -6,7 +6,7 @@ _ROOT = _HERE.parent
 for _p in (_HERE, _ROOT):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
-"""Load a results_recap_grpo checkpoint and evaluate the deployment variants."""
+"""Load a results/pointmass/recap_grpo checkpoint and evaluate the deployment variants."""
 
 
 import json
@@ -22,7 +22,7 @@ from src.recap_grpo import AdvantageConditionedChunkActor
 
 
 ROOT = Path(__file__).resolve().parent
-CKPT = ROOT / "results_recap_grpo" / "checkpoint.pt"
+CKPT = ROOT / "results/pointmass/recap_grpo" / "checkpoint.pt"
 
 
 def main():
@@ -95,7 +95,7 @@ def main():
         "deploy_max_deviation": cfg["deploy_max_deviation"],
     }
     print(json.dumps(result, indent=2))
-    out = ROOT / "results_recap_grpo" / "eval_loaded_checkpoint.json"
+    out = ROOT / "results/pointmass/recap_grpo" / "eval_loaded_checkpoint.json"
     out.write_text(json.dumps(result, indent=2, ensure_ascii=False))
     print("wrote", out)
 

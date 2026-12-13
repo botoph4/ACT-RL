@@ -60,7 +60,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--output",
         type=Path,
-        default=ROOT / "results_franka_recap_grpo",
+        default=ROOT / "results/franka/recap_grpo",
     )
     return parser.parse_args()
 

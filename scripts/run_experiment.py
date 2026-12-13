@@ -41,7 +41,7 @@ from src.rl import ChunkPPOTrainer, GaussianChunkActor, VectorizedEnv
 
 
 ROOT = Path(__file__).resolve().parent
-RESULTS = ROOT / "results"
+RESULTS = ROOT / "results/pointmass/baseline"
 RESULTS.mkdir(exist_ok=True)
 
 DEVICE = torch.device("mps" if torch.backends.mps.is_available() else "cpu")

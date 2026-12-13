@@ -73,10 +73,10 @@ def main():
     }
     print("\n", json.dumps(result, indent=2))
     try:
-        (ROOT / "results_prefix" / "ppo_speed_sweep.json").write_text(
+        (ROOT / "results/pointmass/prefix" / "ppo_speed_sweep.json").write_text(
             json.dumps(result, indent=2, ensure_ascii=False)
         )
-        print("wrote results_prefix/ppo_speed_sweep.json")
+        print("wrote results/pointmass/prefix/ppo_speed_sweep.json")
     except OSError as exc:
         print("could not write ppo_speed_sweep.json:", exc)
 

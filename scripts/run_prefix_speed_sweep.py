@@ -59,10 +59,10 @@ def main():
     }
     print("\nBEST:", best)
     try:
-        (ROOT / "results_prefix" / "speed_sweep.json").write_text(
+        (ROOT / "results/pointmass/prefix" / "speed_sweep.json").write_text(
             json.dumps(result, indent=2, ensure_ascii=False)
         )
-        print("wrote results_prefix/speed_sweep.json")
+        print("wrote results/pointmass/prefix/speed_sweep.json")
     except OSError as exc:
         print("could not write speed_sweep.json:", exc)
 

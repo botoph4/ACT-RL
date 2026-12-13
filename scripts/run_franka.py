@@ -27,7 +27,7 @@ from src.franka_pick_env import FrankaConfig, FrankaPickEnv, action_dim, generat
 
 
 ROOT = Path(__file__).resolve().parent
-RESULTS = ROOT / "results_franka"
+RESULTS = ROOT / "results/franka/act"
 RESULTS.mkdir(exist_ok=True)
 DEVICE = torch.device("cpu")
 torch.set_num_threads(1)

@@ -75,10 +75,10 @@ def main():
     }
     print("\nFINAL:", result["mean"])
     try:
-        (ROOT / "results_prefix" / "final.json").write_text(
+        (ROOT / "results/pointmass/prefix" / "final.json").write_text(
             json.dumps(result, indent=2, ensure_ascii=False)
         )
-        print("wrote results_prefix/final.json")
+        print("wrote results/pointmass/prefix/final.json")
     except OSError as exc:
         print("could not write final.json:", exc)
 

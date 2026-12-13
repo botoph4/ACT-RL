@@ -144,7 +144,7 @@ def main():
     np.random.seed(0)
     cfg = FrankaConfig()
     obs, chunks, _ = generate_franka_demos(n_episodes=120, chunk_size=CHUNK, seed=0, cfg=cfg)
-    bc_path = ROOT / "results_franka_prefix" / "bc_ref.pt"
+    bc_path = ROOT / "results/franka/prefix" / "bc_ref.pt"
     if os.environ.get("ACT_RL_REUSE_BC") == "1" and bc_path.exists():
         ref = PrefixACTVAE(obs_dim(), action_dim(), CHUNK, hidden_dim=128, num_layers=2, num_heads=4)
         ref.load_state_dict(torch.load(bc_path, map_location="cpu"))
@@ -245,10 +245,10 @@ def main():
     rl = rollout_stats(actor.mean, cfg=cfg)
     print(json.dumps({"baseline": baseline, "act_rl_prefix": rl}, indent=2))
     try:
-        (ROOT / "results_franka_prefix" / "rl.json").write_text(
+        (ROOT / "results/franka/prefix" / "rl.json").write_text(
             json.dumps({"baseline": baseline, "act_rl_prefix": rl}, indent=2, ensure_ascii=False)
         )
-        print("wrote results_franka_prefix/rl.json")
+        print("wrote results/franka/prefix/rl.json")
     except OSError as exc:
         print("could not write rl.json:", exc)
 

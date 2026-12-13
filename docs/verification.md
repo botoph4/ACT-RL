@@ -94,9 +94,9 @@ uv run --project /path/to/lerobot-v0.7 --with matplotlib python scripts/run_reca
 
 ```bash
 uv run --project /path/to/lerobot-v0.7 --with matplotlib python scripts/run_recap_grpo.py \
-  --no-grpo --output results_recap_grpo/ablations/no_grpo.json
+  --no-grpo --output results/pointmass/recap_grpo/ablations/no_grpo.json
 uv run --project /path/to/lerobot-v0.7 --with matplotlib python scripts/run_recap_grpo.py \
-  --no-recap --output results_recap_grpo/ablations/no_recap.json
+  --no-recap --output results/pointmass/recap_grpo/ablations/no_recap.json
 ```
 
 局限：仍是二维任务、单 seed；优势条件没有带来额外收益；部署 clamp 是工程约束而非方法本身；

@@ -130,10 +130,10 @@ def main():
     result = {"sync": agg(sync), "naive_async": agg(naive), "prefix_async": agg(pref)}
     print(json.dumps(result, indent=2))
     try:
-        (ROOT / "results_prefix" / "rollout.json").write_text(
+        (ROOT / "results/pointmass/prefix" / "rollout.json").write_text(
             json.dumps(result, indent=2, ensure_ascii=False)
         )
-        print("wrote results_prefix/rollout.json")
+        print("wrote results/pointmass/prefix/rollout.json")
     except OSError as exc:
         print("could not write rollout.json:", exc)
 

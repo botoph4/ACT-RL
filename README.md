@@ -25,7 +25,7 @@
 python3 scripts/run_experiment.py
 ```
 
-脚本会完成演示数据生成、ACT 行为克隆、progress 头训练、chunk-level RL 后训练与评测，并把指标写入 `results/metrics.json`，图像写入 `results/`。
+脚本会完成演示数据生成、ACT 行为克隆、progress 头训练、chunk-level RL 后训练与评测，并把指标写入 `results/pointmass/baseline/metrics.json`，图像写入 `results/pointmass/baseline/`。
 
 Franka + LeRobot 0.7 入口需要 LeRobot 的 uv 环境（详见 [Franka 文档](docs/franka_lerobot.md)）：
 
@@ -38,7 +38,7 @@ uv run --project /path/to/lerobot-v0.7 --with mujoco \
 查看指标、用 `lerobot-eval` 导出视频、或打开实时 MuJoCo 查看器：
 
 ```bash
-python3 -m json.tool results_franka_lerobot_rl/metrics.json
+python3 -m json.tool results/franka/lerobot_rl/metrics.json
 uv run --project /path/to/lerobot-v0.7 --with mujoco mjpython scripts/view_franka_lerobot_rl.py --policy rl
 ```
 
@@ -58,10 +58,10 @@ episode 数，不会训练；训练由 `run_franka_recap_grpo.py --iterations ..
 cd /Users/xingchenli/Documents/dev/ACT-RL
 
 # 先备份当前模型和指标
-cp results_franka_recap_grpo/checkpoint.pt \
-   results_franka_recap_grpo/checkpoint_before_10000.pt
-cp results_franka_recap_grpo/metrics.json \
-   results_franka_recap_grpo/metrics_before_10000.json
+cp results/franka/recap_grpo/checkpoint.pt \
+   results/franka/recap_grpo/checkpoint_before_10000.pt
+cp results/franka/recap_grpo/metrics.json \
+   results/franka/recap_grpo/metrics_before_10000.json
 
 # 后台训练，日志写入 train_10000.log
 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
@@ -69,14 +69,14 @@ nohup uv run --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoc
   python scripts/run_franka_recap_grpo.py \
   --iterations 10000 \
   --eval-episodes 100 \
-  > results_franka_recap_grpo/train_10000.log 2>&1 &
+  > results/franka/recap_grpo/train_10000.log 2>&1 &
 ```
 
 查看进度与最终结果：
 
 ```bash
-tail -f results_franka_recap_grpo/train_10000.log
-python3 -m json.tool results_franka_recap_grpo/metrics.json
+tail -f results/franka/recap_grpo/train_10000.log
+python3 -m json.tool results/franka/recap_grpo/metrics.json
 ```
 
 按 1000 次约 13 分钟、再加 BC 训练和最终评测估算，10,000 次大约需要 **2–2.5 小时**。
@@ -114,8 +114,8 @@ cd /Users/xingchenli/Documents/dev/ACT-RL
 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
 uv run --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with tensorboard \
   python scripts/monitor_recap_grpo.py \
-  --log results_franka_recap_grpo/train_5000.log \
-  --logdir results_franka_recap_grpo/tensorboard \
+  --log results/franka/recap_grpo/train_5000.log \
+  --logdir results/franka/recap_grpo/tensorboard \
   --total 5000
 ```
 
@@ -125,7 +125,7 @@ uv run --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with tensorboard
 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
 uv run --project /Users/xingchenli/Documents/dev/lerobot-v0.7 \
   --with tensorboard --with 'setuptools<81' \
-  tensorboard --logdir results_franka_recap_grpo/tensorboard \
+  tensorboard --logdir results/franka/recap_grpo/tensorboard \
   --port 6006 --host 127.0.0.1
 ```
 
@@ -144,11 +144,11 @@ OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
 uv run --project /Users/xingchenli/Documents/dev/lerobot-v0.7 \
   --with mujoco --with tensorboard --with 'setuptools<81' \
   python scripts/run_franka_recap_grpo.py --iterations 5000 --eval-episodes 100 \
-  --tensorboard-dir results_franka_recap_grpo/tensorboard_native
+  --tensorboard-dir results/franka/recap_grpo/tensorboard_native
 ```
 
-  然后用同样的 `tensorboard --logdir results_franka_recap_grpo/tensorboard_native` 查看。
-- 如果只想在终端看进度，`tail -f results_franka_recap_grpo/train_5000.log` 也可以。
+  然后用同样的 `tensorboard --logdir results/franka/recap_grpo/tensorboard_native` 查看。
+- 如果只想在终端看进度，`tail -f results/franka/recap_grpo/train_5000.log` 也可以。
 
 ### 训练完成后查看推理
 
@@ -174,8 +174,8 @@ uv run --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
 说明：
 
 - 不要在 GUI 里跑 `--episodes 1000`（会看很久）；统计用 `--headless`，可视化看 3–10 个即可。
-- 查看器默认读取 `results_franka_recap_grpo/checkpoint.pt`，可用
-  `--checkpoint results_franka_recap_grpo/checkpoint_before_1000.pt` 查看旧模型。
+- 查看器默认读取 `results/franka/recap_grpo/checkpoint.pt`，可用
+  `--checkpoint results/franka/recap_grpo/checkpoint_before_1000.pt` 查看旧模型。
 - 训练完成后 checkpoint 和 metrics 会覆盖默认路径，所以长时间训练前先备份。
 
 ## 目录结构
@@ -230,13 +230,18 @@ ACT-RL/
   integrations/
     franka_envhub/env.py   # 本地 EnvHub：把 Franka 环境接入 lerobot-eval
     lerobot_policy_franka_act/ # franka_act 策略插件（带 ±max_deviation 约束）
-  results/                 # 二维实验输出
-  results_franka/          # 项目内 ACT 的 Franka 输出
-  results_franka_lerobot/  # LeRobot ACT 的 Franka 输出
-  results_franka_lerobot_rl/ # LeRobot ACT-RL 的 Franka 输出
-  results_franka_act_rl/   # 项目内 ACT-RL 的 Franka 输出
-  results_franka_recap_grpo/ # Franka RECAP+GRPO 输出与 checkpoint
-  results_recap_grpo/      # 二维 RECAP + GRPO 输出与消融
+  results/
+    pointmass/
+      baseline/          # 二维基础实验输出
+      prefix/            # 前缀条件实验输出
+      recap_grpo/        # 二维 RECAP + GRPO 输出与消融
+    franka/
+      act/               # 项目内 ACT 的 Franka 输出
+      act_rl/            # 项目内 ACT-RL 的 Franka 输出
+      lerobot/           # LeRobot ACT 的 Franka 输出
+      lerobot_rl/        # LeRobot ACT-RL 的 Franka 输出
+      prefix/            # Franka 前缀条件实验输出
+      recap_grpo/        # Franka RECAP+GRPO 输出与 checkpoint
 ```
 
 ## 关键结论

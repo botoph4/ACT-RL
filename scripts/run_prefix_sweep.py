@@ -51,8 +51,8 @@ def main():
     result = {"baseline": baseline, "sweep": rows, "best": best}
     print("\nBEST:", best)
     try:
-        (ROOT / "results_prefix" / "sweep.json").write_text(json.dumps(result, indent=2, ensure_ascii=False))
-        print("wrote results_prefix/sweep.json")
+        (ROOT / "results/pointmass/prefix" / "sweep.json").write_text(json.dumps(result, indent=2, ensure_ascii=False))
+        print("wrote results/pointmass/prefix/sweep.json")
     except OSError as exc:
         print("could not write sweep.json:", exc)
 

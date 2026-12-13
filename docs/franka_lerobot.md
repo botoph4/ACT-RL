@@ -37,7 +37,7 @@ cd /Users/xingchenli/Documents/dev/ACT-RL
 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE python3 scripts/run_franka.py
 ```
 
-结果写入 `results_franka/metrics.json`。
+结果写入 `results/franka/act/metrics.json`。
 
 ## 运行（LeRobot 0.7 原生 ACT）
 
@@ -96,7 +96,7 @@ uv run --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
   python scripts/run_franka_lerobot_rl.py
 ```
 
-结果写入 `results_franka_lerobot_rl/metrics.json` 与 `checkpoint.pt`。可用 `ACT_RL_*`
+结果写入 `results/franka/lerobot_rl/metrics.json` 与 `checkpoint.pt`。可用 `ACT_RL_*`
 环境变量覆盖迭代数、学习率、探索噪声、偏差约束与奖励项（见脚本 docstring）。
 
 ### 实测结果
@@ -198,7 +198,7 @@ progress 改善）：
 训练指标是普通 JSON，不是 LeRobot 训练日志：
 
 ```bash
-python3 -m json.tool results_franka_lerobot_rl/metrics.json
+python3 -m json.tool results/franka/lerobot_rl/metrics.json
 ```
 
 `lerobot-info` 只打印系统/依赖信息，`lerobot-dataset-viz` 需要 LeRobotDataset，
@@ -220,8 +220,8 @@ uv run --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
 
 生成：
 
-- `results_franka_lerobot_rl/lerobot/act_baseline`：冻结的 BC 模型；
-- `results_franka_lerobot_rl/lerobot/act_rl_clamped`：RL actor + 冻结参考模型 +
+- `results/franka/lerobot_rl/lerobot/act_baseline`：冻结的 BC 模型；
+- `results/franka/lerobot_rl/lerobot/act_rl_clamped`：RL actor + 冻结参考模型 +
   `max_deviation`，通过 `franka_act` 插件加载，行为与 `run_franka_lerobot_rl.py`
   完全一致（不是未加约束的原始 decoder）。
 
@@ -237,14 +237,14 @@ MuJoCo 离屏渲染。
 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE MUJOCO_GL=glfw \
 uv run --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
   lerobot-eval \
-  --policy.path=results_franka_lerobot_rl/lerobot/act_baseline \
+  --policy.path=results/franka/lerobot_rl/lerobot/act_baseline \
   --env.type=envhub \
   --env.hub_path=integrations/franka_envhub \
   --env.use_native_batch=true \
   --env.trust_remote_code=true \
   --eval.n_episodes=1 --eval.batch_size=1 \
   --policy.device=cpu \
-  --output_dir=results_franka_lerobot_rl/lerobot_eval_baseline
+  --output_dir=results/franka/lerobot_rl/lerobot_eval_baseline
 ```
 
 RL 策略额外加载插件：
@@ -254,14 +254,14 @@ OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE MUJOCO_GL=glfw \
 uv run --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
   --with ./integrations/lerobot_policy_franka_act \
   lerobot-eval \
-  --policy.path=results_franka_lerobot_rl/lerobot/act_rl_clamped \
+  --policy.path=results/franka/lerobot_rl/lerobot/act_rl_clamped \
   --env.type=envhub \
   --env.hub_path=integrations/franka_envhub \
   --env.use_native_batch=true \
   --env.trust_remote_code=true \
   --eval.n_episodes=1 --eval.batch_size=1 \
   --policy.device=cpu \
-  --output_dir=results_franka_lerobot_rl/lerobot_eval_rl
+  --output_dir=results/franka/lerobot_rl/lerobot_eval_rl
 ```
 
 输出：
@@ -275,7 +275,7 @@ uv run --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
 
 注意：
 
-- `lerobot-eval` 是重新跑评测，不会读取 `results_franka_lerobot_rl/metrics.json`；
+- `lerobot-eval` 是重新跑评测，不会读取 `results/franka/lerobot_rl/metrics.json`；
   它生成自己的 `eval_info.json`；
 - 每个 episode 的 `reset()` 会在 x∈[0.56,0.66]、y∈[0.03,0.10] 内重新采样方块位置，
   `--eval.n_episodes` 增大时会得到不同位置而不是重复同一场景；

@@ -275,8 +275,8 @@ def main():
     result = {"baseline": baseline, "act_rl_prefix": rl_stats, "behavior_weight": weight}
     print(json.dumps({"baseline": baseline, "act_rl_prefix": rl_stats}, indent=2))
     try:
-        (ROOT / "results_prefix" / "ppo.json").write_text(json.dumps(result, indent=2, ensure_ascii=False))
-        print("wrote results_prefix/ppo.json")
+        (ROOT / "results/pointmass/prefix" / "ppo.json").write_text(json.dumps(result, indent=2, ensure_ascii=False))
+        print("wrote results/pointmass/prefix/ppo.json")
     except OSError as exc:
         print("could not write ppo.json:", exc)
 

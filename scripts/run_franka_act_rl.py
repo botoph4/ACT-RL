@@ -45,7 +45,7 @@ from src.rl import ChunkPPOTrainer, GaussianChunkActor
 
 
 ROOT = Path(__file__).resolve().parent
-RESULTS = ROOT / "results_franka_act_rl"
+RESULTS = ROOT / "results/franka/act_rl"
 RESULTS.mkdir(exist_ok=True)
 torch.set_num_threads(1)
 

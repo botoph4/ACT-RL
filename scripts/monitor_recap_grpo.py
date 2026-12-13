@@ -19,18 +19,18 @@ It works on a training process that is already running; no restart is needed.
     # terminal 1: bridge the existing log
     uv run --project /path/to/lerobot-v0.7 --with tensorboard \
         python monitor_recap_grpo.py \
-        --log results_franka_recap_grpo/train_5000.log \
-        --logdir results_franka_recap_grpo/tensorboard \
+        --log results/franka/recap_grpo/train_5000.log \
+        --logdir results/franka/recap_grpo/tensorboard \
         --total 5000
 
     # terminal 2: web UI
     uv run --project /path/to/lerobot-v0.7 --with tensorboard \
-        tensorboard --logdir results_franka_recap_grpo/tensorboard --port 6006
+        tensorboard --logdir results/franka/recap_grpo/tensorboard --port 6006
 
 Open http://localhost:6006.
 
 For future runs the trainer itself can write events directly:
-``python run_franka_recap_grpo.py --tensorboard-dir results_franka_recap_grpo/tensorboard``.
+``python run_franka_recap_grpo.py --tensorboard-dir results/franka/recap_grpo/tensorboard``.
 """
 
 from __future__ import annotations

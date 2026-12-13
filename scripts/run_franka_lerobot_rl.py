@@ -64,7 +64,7 @@ from src.rl import ChunkPPOTrainer
 
 
 ROOT = Path(__file__).resolve().parent
-RESULTS = ROOT / "results_franka_lerobot_rl"
+RESULTS = ROOT / "results/franka/lerobot_rl"
 RESULTS.mkdir(exist_ok=True)
 torch.set_num_threads(1)
 

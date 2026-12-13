@@ -8,7 +8,7 @@ for _p in (_HERE, _ROOT):
         sys.path.insert(0, str(_p))
 """Visualize the Franka RECAP+GRPO checkpoint in MuJoCo.
 
-Loads ``results_franka_recap_grpo/checkpoint.pt`` and replays the
+Loads ``results/franka/recap_grpo/checkpoint.pt`` and replays the
 advantage-conditioned actor with its internal ±max_deviation clamp around the
 frozen BC mean.  Each episode resets the cube to a new random position.
 
@@ -59,7 +59,7 @@ from src.franka_pick_env import FrankaConfig, FrankaPickEnv, action_dim, obs_dim
 from src.recap_grpo import AdvantageConditionedChunkActor
 
 
-CHECKPOINT = Path("results_franka_recap_grpo/checkpoint.pt")
+CHECKPOINT = Path("results/franka/recap_grpo/checkpoint.pt")
 CHUNK = 8
 EXEC = 6
 LATENT = 8

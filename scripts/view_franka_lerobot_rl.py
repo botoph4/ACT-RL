@@ -8,7 +8,7 @@ for _p in (_HERE, _ROOT):
         sys.path.insert(0, str(_p))
 """Watch the ACT-RL Franka checkpoint in the MuJoCo viewer.
 
-Loads ``results_franka_lerobot_rl/checkpoint.pt`` and replays it, either the
+Loads ``results/franka/lerobot_rl/checkpoint.pt`` and replays it, either the
 frozen BC baseline or the RL actor with its deviation clamp.
 
 On macOS the native MuJoCo passive viewer requires the ``mjpython`` launcher::
@@ -49,7 +49,7 @@ from src.franka_pick_env import FrankaConfig, FrankaPickEnv
 from src.lerobot_act import EXEC, LeRobotChunkActor, build_config, make_reference_mean
 
 
-CHECKPOINT = "results_franka_lerobot_rl/checkpoint.pt"
+CHECKPOINT = "results/franka/lerobot_rl/checkpoint.pt"
 MJPYTHON_HINT = (
     "The native MuJoCo passive viewer needs mjpython on macOS. Run:\n"
     "  uv run --project /path/to/lerobot-v0.7 --with mujoco \\\n"

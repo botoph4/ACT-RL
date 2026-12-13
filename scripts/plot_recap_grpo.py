@@ -8,7 +8,7 @@ for _p in (_HERE, _ROOT):
         sys.path.insert(0, str(_p))
 """Plot RECAP+GRPO results: evaluation/ablation comparison and training curves.
 
-Reads ``results_recap_grpo/metrics.json`` plus the two ablation files and writes
+Reads ``results/pointmass/recap_grpo/metrics.json`` plus the two ablation files and writes
 light/dark PNGs and a markdown table.  Run with::
 
     uv run --project /path/to/lerobot-v0.7 --with matplotlib \
@@ -29,7 +29,7 @@ from matplotlib import font_manager
 
 
 ROOT = Path(__file__).resolve().parent
-RESULTS = ROOT / "results_recap_grpo"
+RESULTS = ROOT / "results/pointmass/recap_grpo"
 
 THEMES = {
     "light": {
