@@ -1,6 +1,13 @@
+from __future__ import annotations
+import sys
+from pathlib import Path as _Path
+_HERE = _Path(__file__).resolve().parent
+_ROOT = _HERE.parent
+for _p in (_HERE, _ROOT):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 """PPO speed-weight sweep with multiple seeds at behavior=0.10."""
 
-from __future__ import annotations
 
 import json
 from pathlib import Path

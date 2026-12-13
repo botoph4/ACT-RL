@@ -1,3 +1,11 @@
+from __future__ import annotations
+import sys
+from pathlib import Path as _Path
+_HERE = _Path(__file__).resolve().parent
+_ROOT = _HERE.parent
+for _p in (_HERE, _ROOT):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 """Franka ACT-RL with the project's own ACTVAE and chunk-level PPO.
 
 This is the controlled counterpart to ``run_franka_lerobot_rl.py``: same
@@ -15,7 +23,6 @@ and the repo tooling share it; the policy itself is pure torch):
         python run_franka_act_rl.py
 """
 
-from __future__ import annotations
 
 import json
 import random

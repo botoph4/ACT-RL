@@ -1,3 +1,11 @@
+from __future__ import annotations
+import sys
+from pathlib import Path as _Path
+_HERE = _Path(__file__).resolve().parent
+_ROOT = _HERE.parent
+for _p in (_HERE, _ROOT):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 """Export ACT-RL Franka checkpoints in LeRobot's loadable format.
 
 Writes two checkpoints under ``results_franka_lerobot_rl/lerobot/``:
@@ -16,7 +24,6 @@ Run with LeRobot 0.7's uv environment::
         python export_franka_lerobot_checkpoint.py
 """
 
-from __future__ import annotations
 
 import dataclasses
 import shutil

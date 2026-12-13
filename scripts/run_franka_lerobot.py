@@ -1,3 +1,11 @@
+from __future__ import annotations
+import sys
+from pathlib import Path as _Path
+_HERE = _Path(__file__).resolve().parent
+_ROOT = _HERE.parent
+for _p in (_HERE, _ROOT):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 """Franka MuJoCo pick experiment using LeRobot 0.7's ACTPolicy.
 
 Run with LeRobot 0.7's uv environment and mujoco injected:
@@ -9,7 +17,6 @@ This trains LeRobot's built-in ACT policy on our Franka approach-grasp-lift
 demonstrations and evaluates success on the MuJoCo environment.
 """
 
-from __future__ import annotations
 
 import json
 import random

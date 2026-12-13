@@ -46,7 +46,7 @@
 ## 复现命令
 
 ```bash
-python3 run_experiment.py
+python3 scripts/run_experiment.py
 ```
 
 结果写入 `results/metrics.json`、`results/training_curves.png`、`results/act_vs_rl.png` 和 `results/progress_switch_demo.png`。
@@ -87,15 +87,15 @@ python3 run_experiment.py
 复现：
 
 ```bash
-uv run --project /path/to/lerobot-v0.7 --with matplotlib python run_recap_grpo.py
+uv run --project /path/to/lerobot-v0.7 --with matplotlib python scripts/run_recap_grpo.py
 ```
 
 消融：
 
 ```bash
-uv run --project /path/to/lerobot-v0.7 --with matplotlib python run_recap_grpo.py \
+uv run --project /path/to/lerobot-v0.7 --with matplotlib python scripts/run_recap_grpo.py \
   --no-grpo --output results_recap_grpo/ablations/no_grpo.json
-uv run --project /path/to/lerobot-v0.7 --with matplotlib python run_recap_grpo.py \
+uv run --project /path/to/lerobot-v0.7 --with matplotlib python scripts/run_recap_grpo.py \
   --no-recap --output results_recap_grpo/ablations/no_recap.json
 ```
 

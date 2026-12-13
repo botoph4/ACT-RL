@@ -34,7 +34,7 @@ table-top pick-and-place。
 
 ```bash
 cd /Users/xingchenli/Documents/dev/ACT-RL
-OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE python3 run_franka.py
+OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE python3 scripts/run_franka.py
 ```
 
 结果写入 `results_franka/metrics.json`。
@@ -47,7 +47,7 @@ uv sync
 cd /Users/xingchenli/Documents/dev/ACT-RL
 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
 uv run --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
-  python run_franka_lerobot.py
+  python scripts/run_franka_lerobot.py
 ```
 
 `run_franka_lerobot.py` 直接实例化 LeRobot 0.7 的 `ACTConfig` 与 `ACTPolicy`，使用
@@ -93,7 +93,7 @@ actor 均值被约束在冻结 BC 均值 ±`max_deviation`（默认 0.003）内�
 ```bash
 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
 uv run --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
-  python run_franka_lerobot_rl.py
+  python scripts/run_franka_lerobot_rl.py
 ```
 
 结果写入 `results_franka_lerobot_rl/metrics.json` 与 `checkpoint.pt`。可用 `ACT_RL_*`
@@ -215,7 +215,7 @@ python3 -m json.tool results_franka_lerobot_rl/metrics.json
 cd /Users/xingchenli/Documents/dev/ACT-RL
 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
 uv run --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
-  python export_franka_lerobot_checkpoint.py
+  python scripts/export_franka_lerobot_checkpoint.py
 ```
 
 生成：
@@ -293,7 +293,7 @@ CLI 只输出视频；要实时观察机械臂运动。macOS 上 MuJoCo 的 `lau
 ```bash
 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
 uv run --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
-  mjpython view_franka_lerobot_rl.py --policy rl --episodes 3
+  mjpython scripts/view_franka_lerobot_rl.py --policy rl --episodes 3
 ```
 
 如果直接用 `python` 运行，脚本会检测到 `launch_passive` 不可用并自动回退到

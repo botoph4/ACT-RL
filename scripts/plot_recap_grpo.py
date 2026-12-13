@@ -1,3 +1,11 @@
+from __future__ import annotations
+import sys
+from pathlib import Path as _Path
+_HERE = _Path(__file__).resolve().parent
+_ROOT = _HERE.parent
+for _p in (_HERE, _ROOT):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 """Plot RECAP+GRPO results: evaluation/ablation comparison and training curves.
 
 Reads ``results_recap_grpo/metrics.json`` plus the two ablation files and writes
@@ -7,7 +15,6 @@ light/dark PNGs and a markdown table.  Run with::
         python plot_recap_grpo.py
 """
 
-from __future__ import annotations
 
 import argparse
 import json

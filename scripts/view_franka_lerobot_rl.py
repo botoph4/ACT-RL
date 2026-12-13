@@ -1,3 +1,11 @@
+from __future__ import annotations
+import sys
+from pathlib import Path as _Path
+_HERE = _Path(__file__).resolve().parent
+_ROOT = _HERE.parent
+for _p in (_HERE, _ROOT):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 """Watch the ACT-RL Franka checkpoint in the MuJoCo viewer.
 
 Loads ``results_franka_lerobot_rl/checkpoint.pt`` and replays it, either the
@@ -16,7 +24,6 @@ without a window (e.g. over SSH).
 Close the window (or press q / Esc) to stop.
 """
 
-from __future__ import annotations
 
 import os
 

@@ -28,7 +28,7 @@ q_i = step_emb[i] + cond,       i >= prefix_len
 
 ```bash
 cd /Users/xingchenli/Documents/dev/ACT-RL
-OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE python3 run_prefix_demo.py
+OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE python3 scripts/run_prefix_demo.py
 ```
 
 ## 结果（prefix_len=4）
@@ -187,12 +187,12 @@ actor clipping、更低的 actor 学习率，或每步更多 episode，而不是
 RL 的 suffix-only 数学已经实现并通过数值冒烟测试：
 
 ```bash
-python3 test_prefix_rl.py
+python3 scripts/test_prefix_rl.py
 ```
 
 LeRobot 侧前缀注入验证（需 LeRobot uv 环境）：
 
 ```bash
 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
-UV_PROJECT=/path/to/lerobot-v0.7 uv run python test_prefix_lerobot.py
+UV_PROJECT=/path/to/lerobot-v0.7 uv run python scripts/test_prefix_lerobot.py
 ```

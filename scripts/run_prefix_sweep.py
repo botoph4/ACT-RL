@@ -1,6 +1,13 @@
-"""Sweep the speed penalty weight at a fixed behavior-prior weight."""
-
 from __future__ import annotations
+import sys
+from pathlib import Path as _Path
+_HERE = _Path(__file__).resolve().parent
+_ROOT = _HERE.parent
+for _p in (_HERE, _ROOT):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+"""Sweep the behavior-prior weight from 0.1 to 1.0 on top of one BC checkpoint."""
+
 
 import json
 from pathlib import Path
@@ -15,8 +22,8 @@ from src.env import EnvConfig, make_dataset
 ROOT = Path(__file__).resolve().parent
 torch.set_num_threads(1)
 
-BEHAVIOR_WEIGHT = 0.10
-SPEEDS = [0.005, 0.008, 0.010, 0.015, 0.020]
+WEIGHTS = [0.05, 0.08, 0.10, 0.12, 0.15]
+SPEED_WEIGHT = 0.005
 
 
 def main():
@@ -29,35 +36,25 @@ def main():
     print("baseline:", baseline)
 
     rows = []
-    for sw in SPEEDS:
-        print(f"\n=== speed_weight={sw} (behavior={BEHAVIOR_WEIGHT}) ===")
+    for w in WEIGHTS:
+        print(f"\n=== behavior_weight={w} ===")
         actor, _ = run_rl(
-            ref,
-            behavior_weight=BEHAVIOR_WEIGHT,
-            iters=40,
-            episodes=6,
-            speed_weight=sw,
+            ref, behavior_weight=w, iters=40, episodes=6, speed_weight=SPEED_WEIGHT
         )
         stats = rollout_stats(actor.mean)
-        row = {"speed_weight": sw, **stats}
+        row = {"behavior_weight": w, **stats}
         rows.append(row)
         print("result:", row)
 
+    # Pick best: highest success, then fewest steps, then lowest jerk.
     best = max(rows, key=lambda r: (r["success_rate"], -r["mean_steps"], -r["mean_boundary_jerk"]))
-    result = {
-        "behavior_weight": BEHAVIOR_WEIGHT,
-        "baseline": baseline,
-        "sweep": rows,
-        "best": best,
-    }
+    result = {"baseline": baseline, "sweep": rows, "best": best}
     print("\nBEST:", best)
     try:
-        (ROOT / "results_prefix" / "speed_sweep.json").write_text(
-            json.dumps(result, indent=2, ensure_ascii=False)
-        )
-        print("wrote results_prefix/speed_sweep.json")
+        (ROOT / "results_prefix" / "sweep.json").write_text(json.dumps(result, indent=2, ensure_ascii=False))
+        print("wrote results_prefix/sweep.json")
     except OSError as exc:
-        print("could not write speed_sweep.json:", exc)
+        print("could not write sweep.json:", exc)
 
 
 if __name__ == "__main__":

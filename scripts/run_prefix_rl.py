@@ -1,6 +1,19 @@
-"""Suffix-only clipped PPO on the Franka prefix-conditioned ACT."""
-
 from __future__ import annotations
+import sys
+from pathlib import Path as _Path
+_HERE = _Path(__file__).resolve().parent
+_ROOT = _HERE.parent
+for _p in (_HERE, _ROOT):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+"""Prefix-conditioned ACT with suffix-only clipped PPO + GAE.
+
+Training and deployment share the same RTC geometry:
+chunk=8, delay=3, executed suffix=5.  Each decision samples the suffix
+[d, d+5) conditioned on a committed prefix [0, d); the last 3 executed suffix
+actions become the prefix of the next decision.
+"""
+
 
 import copy
 import json
@@ -9,15 +22,10 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from torch import nn
 
 from src.act_prefix import PrefixACTVAE, prefix_loss, sample_delays
-from src.franka_pick_env import (
-    FrankaConfig,
-    FrankaPickEnv,
-    action_dim,
-    generate_franka_demos,
-    obs_dim,
-)
+from src.env import EnvConfig, PointMassEnv, action_dim, make_dataset, obs_dim
 from src.prefix_rl import PrefixGaussianChunkActor, behavior_mse
 from src.rl import Critic
 
@@ -27,23 +35,23 @@ torch.set_num_threads(1)
 
 CHUNK = 8
 DELAY = 3
-SUFFIX = CHUNK - DELAY
+SUFFIX = CHUNK - DELAY  # 5 executed steps per decision
 
 
-def train_bc(obs, chunks, epochs=60, batch_size=128):
+def train_bc(obs, chunks, epochs=120, batch_size=128):
     model = PrefixACTVAE(obs_dim(), action_dim(), CHUNK, hidden_dim=128, num_layers=2, num_heads=4)
     opt = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=1e-4)
     gen = torch.Generator().manual_seed(0)
-    ot = torch.from_numpy(obs).float()
-    ct = torch.from_numpy(chunks).float()
-    n = ot.shape[0]
+    obs_t = torch.from_numpy(obs).float()
+    chunk_t = torch.from_numpy(chunks).float()
+    n = obs_t.shape[0]
     for _ in range(epochs):
         model.train()
         perm = torch.randperm(n)
         for i in range(0, n, batch_size):
             idx = perm[i : i + batch_size]
-            o = ot[idx]
-            c = ct[idx]
+            o = obs_t[idx]
+            c = chunk_t[idx]
             d = sample_delays(o.shape[0], DELAY, gen)
             with torch.no_grad():
                 self_pred = model.decode(o)
@@ -65,17 +73,16 @@ def train_bc(obs, chunks, epochs=60, batch_size=128):
 
 
 @torch.no_grad()
-def rollout_stats(mean_fn, n_episodes=16, cfg=None):
-    cfg = cfg or FrankaConfig()
+def rollout_stats(mean_fn, n_episodes=32):
     succ, steps, jerks = [], [], []
     for seed in range(n_episodes):
-        env = FrankaPickEnv(cfg, seed=400 + seed)
+        env = PointMassEnv(EnvConfig(), seed=1000 + seed)
         obs = env.reset()
         buf = np.zeros((0, action_dim()), dtype=np.float32)
         done = False
         n = 0
         jerk = 0.0
-        while not done and n < cfg.max_steps:
+        while not done and n < 160:
             o = torch.from_numpy(obs).float().unsqueeze(0)
             if len(buf) == 0:
                 full = mean_fn(o).detach()
@@ -83,13 +90,13 @@ def rollout_stats(mean_fn, n_episodes=16, cfg=None):
             elif len(buf) == DELAY:
                 prefix = torch.from_numpy(buf).float().unsqueeze(0)
                 full = mean_fn(o, prefix=prefix, prefix_len=DELAY).detach()
-                jerk += float(np.linalg.norm(full[0, DELAY].cpu().numpy() - buf[-1]))
+                jerk += float(np.linalg.norm(full[0, 0].cpu().numpy() - buf[-1]))
                 buf = np.concatenate([buf, full[0, DELAY:].cpu().numpy()], axis=0)
             a = buf[0]
             buf = buf[1:]
             obs, _, done, _ = env.step(a)
             n += 1
-        succ.append(int(env.success()))
+        succ.append(int(env.state.done and env.state.subtask_idx == len(env.targets) - 1))
         steps.append(n)
         jerks.append(jerk / max(1, n))
     return {
@@ -99,26 +106,38 @@ def rollout_stats(mean_fn, n_episodes=16, cfg=None):
     }
 
 
-def collect_batch(actor, n_episodes, seed_offset, cfg):
+def collect_batch(
+    actor: PrefixGaussianChunkActor,
+    n_episodes: int,
+    seed_offset: int,
+    speed_weight: float = 0.0,
+):
+    """Collect decision-level rollouts grouped by episode."""
     episodes = []
     for ep in range(n_episodes):
-        env = FrankaPickEnv(cfg, seed=seed_offset + ep)
+        env = PointMassEnv(EnvConfig(), seed=seed_offset + ep)
         obs = env.reset()
         leftover = None
         done = False
         steps = 0
         recs = {"obs": [], "act": [], "logp": [], "rew": [], "next": [], "done": [], "prefix": [], "d": []}
-        while not done and steps < cfg.max_steps:
+        while not done and steps < 160:
             o = torch.from_numpy(obs).float().unsqueeze(0)
-            prefix, d = (None, 0) if leftover is None else (leftover, DELAY)
+            if leftover is None:
+                prefix, d = None, 0
+            else:
+                prefix, d = leftover, DELAY
             act, logp = actor.sample_suffix(o, prefix, d, SUFFIX)
             reward = 0.0
+            executed = 0
             for k in range(SUFFIX):
                 obs, r, done, _ = env.step(act[0, k].detach().cpu().numpy())
                 reward += r
                 steps += 1
+                executed += 1
                 if done:
                     break
+            reward -= speed_weight * executed
             leftover = act[:, -DELAY:].detach()
             recs["obs"].append(o)
             recs["act"].append(act.detach())
@@ -132,39 +151,33 @@ def collect_batch(actor, n_episodes, seed_offset, cfg):
     return episodes
 
 
-def main():
-    torch.manual_seed(0)
-    np.random.seed(0)
-    cfg = FrankaConfig()
-    obs, chunks, _ = generate_franka_demos(n_episodes=120, chunk_size=CHUNK, seed=0, cfg=cfg)
-    bc_path = ROOT / "results_franka_prefix" / "bc_ref.pt"
-    if os.environ.get("ACT_RL_REUSE_BC") == "1" and bc_path.exists():
-        ref = PrefixACTVAE(obs_dim(), action_dim(), CHUNK, hidden_dim=128, num_layers=2, num_heads=4)
-        ref.load_state_dict(torch.load(bc_path, map_location="cpu"))
-        ref.eval()
-        print("loaded BC checkpoint:", bc_path)
-    else:
-        ref = train_bc(obs, chunks, epochs=60)
-        torch.save(ref.state_dict(), bc_path)
-        print("saved BC checkpoint:", bc_path)
-    baseline = rollout_stats(ref.decode, cfg=cfg)
-    print("baseline:", baseline)
-
-    actor = PrefixGaussianChunkActor(copy.deepcopy(ref), init_std=0.01)
+def run_rl(
+    ref: PrefixACTVAE,
+    behavior_weight: float,
+    iters: int = 80,
+    episodes: int = 8,
+    speed_weight: float = 0.0,
+    seed_offset: int = 0,
+    lr: float = 1e-4,
+    clip_eps: float = 0.2,
+):
+    actor = PrefixGaussianChunkActor(copy.deepcopy(ref), init_std=0.05)
     critic = Critic(obs_dim(), hidden=128)
-    opt = torch.optim.Adam(list(actor.parameters()) + list(critic.parameters()), lr=1e-6)
-    critic_opt = torch.optim.Adam(critic.parameters(), lr=1e-4)
+    opt = torch.optim.Adam(list(actor.parameters()) + list(critic.parameters()), lr=lr)
     ref_mean_fn = lambda o: ref.decode(o).detach()
     gamma = 0.995 ** SUFFIX
     lam = 0.95
-    behavior_weight = 1.0
-    warmup = int(os.environ.get("ACT_RL_CRITIC_WARMUP", "10"))
-    iters = int(os.environ.get("ACT_RL_ITERS", "20"))
 
+    history = {"reward": [], "policy_loss": [], "value_loss": [], "behavior_mse": []}
     for it in range(iters):
-        eps = collect_batch(actor, 4, seed_offset=6000 + it * 4, cfg=cfg)
+        eps = collect_batch(
+            actor,
+            episodes,
+            seed_offset=seed_offset + it * episodes,
+            speed_weight=speed_weight,
+        )
         obs_all, act_all, logp_all, adv_all, ret_all = [], [], [], [], []
-        prefix_all, d_all = [], []
+        behavior_all, prefix_all, d_all = [], [], []
         for rec in eps:
             n = len(rec["obs"])
             o = torch.cat(rec["obs"])
@@ -186,64 +199,86 @@ def main():
             logp_all.append(torch.cat(rec["logp"]))
             adv_all.append(adv)
             ret_all.append(ret)
+            behavior_all.append(
+                behavior_mse(
+                    actor,
+                    o,
+                    ref_mean_fn(o),
+                    rec["prefix"][0],
+                    rec["d"][0],
+                )
+            )
             prefix_all.extend(rec["prefix"])
             d_all.extend(rec["d"])
-        obs_b = torch.cat(obs_all)
-        act_b = torch.cat(act_all)
+
+        obs = torch.cat(obs_all)
+        act = torch.cat(act_all)
         old_logp = torch.cat(logp_all)
         adv = torch.cat(adv_all)
         ret = torch.cat(ret_all)
         adv = (adv - adv.mean()) / (adv.std() + 1e-8)
 
-        pl = vl = bm = 0.0
+        # PPO epochs over the flattened batch (loop per sample for prefix).
+        policy_loss = value_loss = bm = 0.0
         cnt = 0
-        warmup_mode = it < warmup
-        for i in range(obs_b.shape[0]):
-            new_logp = actor.log_prob_suffix(
-                obs_b[i : i + 1], act_b[i : i + 1], prefix_all[i], d_all[i]
-            )
+        for i in range(obs.shape[0]):
+            new_logp = actor.log_prob_suffix(obs[i : i + 1], act[i : i + 1], prefix_all[i], d_all[i])
             ratio = torch.exp(new_logp - old_logp[i].detach())
             surr1 = ratio * adv[i]
-            surr2 = torch.clamp(ratio, 0.8, 1.2) * adv[i]
-            p = -torch.min(surr1, surr2)
-            v_old = critic(obs_b[i : i + 1]).detach()
-            v_new = critic(obs_b[i : i + 1])
-            v_clipped = v_old + (v_new - v_old).clamp(-0.2, 0.2)
-            v = ((v_new - ret[i].detach()) ** 2 + (v_clipped - ret[i].detach()) ** 2).mean() * 0.5
-            b = behavior_mse(
+            surr2 = torch.clamp(ratio, 1 - clip_eps, 1 + clip_eps) * adv[i]
+            pl = -torch.min(surr1, surr2)
+            vl = (critic(obs[i : i + 1]) - ret[i].detach()) ** 2
+            behavior = behavior_mse(
                 actor,
-                obs_b[i : i + 1],
-                ref_mean_fn(obs_b[i : i + 1]),
+                obs[i : i + 1],
+                ref_mean_fn(obs[i : i + 1]),
                 prefix_all[i],
                 d_all[i],
             )
-            if warmup_mode:
-                critic_opt.zero_grad()
-                v.backward()
-                torch.nn.utils.clip_grad_norm_(critic.parameters(), 1.0)
-                critic_opt.step()
-            else:
-                loss = p + 0.5 * v + behavior_weight * b
-                opt.zero_grad()
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(list(actor.parameters()) + list(critic.parameters()), 1.0)
-                opt.step()
-            pl += float(p.item())
-            vl += float(v.item())
-            bm += float(b.item())
+            loss = pl + 0.5 * vl + behavior_weight * behavior
+            opt.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(list(actor.parameters()) + list(critic.parameters()), 1.0)
+            opt.step()
+            policy_loss += float(pl.item())
+            value_loss += float(vl.item())
+            bm += float(behavior.item())
             cnt += 1
-        if it % 5 == 0 or it == 19:
-            print(f"it {it}: policy={pl/cnt:.4f} value={vl/cnt:.4f} behavior={bm/cnt:.4f}")
+        if cnt:
+            policy_loss /= cnt
+            value_loss /= cnt
+            bm /= cnt
+        history["reward"].append(float(ret.mean().item()))
+        history["policy_loss"].append(policy_loss)
+        history["value_loss"].append(value_loss)
+        history["behavior_mse"].append(bm)
+        if it % 10 == 0 or it == iters - 1:
+            print(f"it {it}: reward={history['reward'][-1]:.3f} policy={policy_loss:.4f} value={value_loss:.4f} behavior={bm:.4f}")
+    return actor, history
 
-    rl = rollout_stats(actor.mean, cfg=cfg)
-    print(json.dumps({"baseline": baseline, "act_rl_prefix": rl}, indent=2))
+
+def main():
+    torch.manual_seed(0)
+    np.random.seed(0)
+    cfg = EnvConfig()
+    obs, chunks, _ = make_dataset(500, seed=0, cfg=cfg, chunk_size=CHUNK)
+    ref = train_bc(obs, chunks, epochs=120)
+    baseline = rollout_stats(ref.decode)
+    print("baseline:", baseline)
+
+    weight = float(os.environ.get("ACT_RL_BEHAVIOR", "0.10"))
+    speed = float(os.environ.get("ACT_RL_SPEED", "0.0"))
+    iters = int(os.environ.get("ACT_RL_ITERS", "40"))
+    episodes = int(os.environ.get("ACT_RL_EPISODES", "8"))
+    actor, history = run_rl(ref, weight, iters=iters, episodes=episodes, speed_weight=speed)
+    rl_stats = rollout_stats(actor.mean)
+    result = {"baseline": baseline, "act_rl_prefix": rl_stats, "behavior_weight": weight}
+    print(json.dumps({"baseline": baseline, "act_rl_prefix": rl_stats}, indent=2))
     try:
-        (ROOT / "results_franka_prefix" / "rl.json").write_text(
-            json.dumps({"baseline": baseline, "act_rl_prefix": rl}, indent=2, ensure_ascii=False)
-        )
-        print("wrote results_franka_prefix/rl.json")
+        (ROOT / "results_prefix" / "ppo.json").write_text(json.dumps(result, indent=2, ensure_ascii=False))
+        print("wrote results_prefix/ppo.json")
     except OSError as exc:
-        print("could not write rl.json:", exc)
+        print("could not write ppo.json:", exc)
 
 
 if __name__ == "__main__":

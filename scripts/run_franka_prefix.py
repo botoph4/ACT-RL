@@ -1,3 +1,11 @@
+from __future__ import annotations
+import sys
+from pathlib import Path as _Path
+_HERE = _Path(__file__).resolve().parent
+_ROOT = _HERE.parent
+for _p in (_HERE, _ROOT):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 """Franka MuJoCo reach-and-grasp with a prefix-conditioned ACT decoder.
 
 Uses the project PrefixACTVAE (not LeRobot) to keep the run dependency-light.
@@ -5,7 +13,6 @@ It mirrors run_prefix_rollout.py: train BC with scheduled sampling, then
 compare sync / naive-async / prefix-async execution on the Franka pick task.
 """
 
-from __future__ import annotations
 
 import json
 from pathlib import Path

@@ -87,20 +87,20 @@ L_GRPO = -mean(min(rho_i A_i,
 ```bash
 MPLCONFIGDIR=/private/tmp/act-rl-mpl \
 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
-python3 run_recap_grpo.py
+python3 scripts/run_recap_grpo.py
 ```
 
 Franka 入口：
 
 ```bash
 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
-python3 run_franka_recap_grpo.py
+python3 scripts/run_franka_recap_grpo.py
 ```
 
 数值测试：
 
 ```bash
-KMP_DUPLICATE_LIB_OK=TRUE python3 test_recap_grpo.py
+KMP_DUPLICATE_LIB_OK=TRUE python3 scripts/test_recap_grpo.py
 ```
 
 ## 需要报告的证据

@@ -1,6 +1,13 @@
+from __future__ import annotations
+import sys
+from pathlib import Path as _Path
+_HERE = _Path(__file__).resolve().parent
+_ROOT = _HERE.parent
+for _p in (_HERE, _ROOT):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 """Franka ACT-RL with RECAP value conditioning and GRPO chunk refinement."""
 
-from __future__ import annotations
 
 import argparse
 import json
@@ -44,6 +51,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--behavior-weight", type=float, default=1.0)
     parser.add_argument("--no-recap", action="store_true")
     parser.add_argument("--no-grpo", action="store_true")
+    parser.add_argument(
+        "--tensorboard-dir",
+        type=Path,
+        default=None,
+        help="write live TensorBoard scalars here (requires the tensorboard package)",
+    )
     parser.add_argument(
         "--output",
         type=Path,
@@ -132,6 +145,14 @@ def main() -> None:
     )
     print(f"seeded replay with {demo_count} demonstration chunks")
 
+    writer = None
+    if args.tensorboard_dir is not None:
+        from torch.utils.tensorboard import SummaryWriter
+
+        args.tensorboard_dir.mkdir(parents=True, exist_ok=True)
+        writer = SummaryWriter(log_dir=str(args.tensorboard_dir))
+        print(f"TensorBoard logdir: {args.tensorboard_dir}")
+
     rollout_history: list[dict[str, float]] = []
     started = time.time()
     for iteration in range(args.iterations):
@@ -146,13 +167,28 @@ def main() -> None:
             use_recap=(not args.no_recap) and not warmup,
             use_grpo=(not args.no_grpo) and not warmup,
         )
+        stats["train_success_rate"] = float(env.success_rate)
+        stats["episodes"] = float(env.episodes)
         rollout_history.append(stats)
+        if writer is not None:
+            for key, value in stats.items():
+                writer.add_scalar(f"train/{key}", float(value), iteration)
+            elapsed = time.time() - started
+            writer.add_scalar("time/elapsed_s", elapsed, iteration)
+            writer.add_scalar(
+                "time/eta_s",
+                elapsed / (iteration + 1) * max(0, args.iterations - iteration - 1),
+                iteration,
+            )
+            writer.flush()
         if iteration % 5 == 0 or iteration == args.iterations - 1:
             print(
                 f"iteration {iteration}: reward={stats['mean_reward']:.4f} "
                 f"value={stats['value_loss']:.4f} "
                 f"recap={stats.get('recap_action_loss', 0.0):.4f} "
                 f"grpo={stats.get('grpo_policy_loss', 0.0):.4f} "
+                f"success={stats['train_success_rate']:.3f} "
+                f"episodes={int(stats['episodes'])} "
                 f"({time.time() - started:.1f}s)"
             )
 
@@ -196,6 +232,8 @@ def main() -> None:
     (args.output / "metrics.json").write_text(
         json.dumps(metrics, indent=2, ensure_ascii=False)
     )
+    if writer is not None:
+        writer.close()
     print("wrote", args.output / "metrics.json")
 
 
