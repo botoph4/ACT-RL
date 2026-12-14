@@ -18,10 +18,12 @@ class ACTVAE(nn.Module):
         latent_dim: int = 8,
         num_layers: int = 2,
         num_heads: int = 4,
+        split_gripper: bool = False,
     ):
         super().__init__()
         self.chunk_size = chunk_size
         self.action_dim = action_dim
+        self.split_gripper = split_gripper
         self.obs_net = nn.Sequential(
             nn.Linear(obs_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
@@ -50,7 +52,14 @@ class ACTVAE(nn.Module):
             activation="gelu",
         )
         self.dec = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
-        self.head = nn.Linear(hidden_dim, action_dim)
+        if split_gripper:
+            # Joint targets from one head, a separate sigmoid head for the
+            # binary suction/release dimension.
+            self.head = nn.Linear(hidden_dim, action_dim - 1)
+            self.gripper_head = nn.Linear(hidden_dim, 1)
+        else:
+            self.head = nn.Linear(hidden_dim, action_dim)
+            self.gripper_head = None
 
     def encode(self, obs: torch.Tensor, chunk: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         x = torch.cat([obs, chunk.reshape(chunk.shape[0], -1)], dim=-1)
@@ -63,7 +72,21 @@ class ACTVAE(nn.Module):
         # Broadcast the condition into every future step query.
         queries = self.step_emb.unsqueeze(0) + cond.unsqueeze(1)  # [B, K, H]
         out = self.dec(queries)
+        if self.gripper_head is not None:
+            joints = self.head(out)
+            gripper_logit = self.gripper_head(out)
+            gripper_action = 1.0 - 2.0 * torch.sigmoid(gripper_logit)
+            return torch.cat([joints, gripper_action], dim=-1)
         return self.head(out)  # [B, K, A]
+
+    def decode_gripper_logit(self, obs: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+        """Return the raw sigmoid logit for the suction dimension."""
+        assert self.gripper_head is not None
+        h_obs = self.obs_net(obs)
+        cond = self.cond_proj(torch.cat([h_obs, z], dim=-1))
+        queries = self.step_emb.unsqueeze(0) + cond.unsqueeze(1)
+        out = self.dec(queries)
+        return self.gripper_head(out)  # [B, K, 1]
 
     def sample_z(self, mu: torch.Tensor, logvar: torch.Tensor, deterministic: bool = True):
         if deterministic:

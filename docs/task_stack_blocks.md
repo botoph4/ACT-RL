@@ -142,3 +142,47 @@
 - 多物体抓取和堆叠的接触稳定性；
 - 路径规划示教是否物理可行；
 - RL 在长任务稀疏成功奖励下的信用分配。
+
+## 7. 运行与可视化
+
+脚本示教由 `src/franka_stack_demos.py` 生成，不需要训练 checkpoint。查看器把每一步动作
+按 20 Hz 回放到 MuJoCo：
+
+```bash
+cd /Users/xingchenli/Documents/dev/ACT-RL
+OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
+uv run --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
+  mjpython scripts/view_franka_stack_demos.py --episodes 2
+```
+
+参数：
+
+- `--episodes`：回放多少个脚本示教 episode（默认 2）；
+- `--seed`：方块初始布局的 seed；
+- `--fps`：回放速度，默认 20（与 20 Hz 控制周期一致）；
+- `--backend auto|mujoco|opencv`：macOS 原生窗口需要 `mjpython`；普通 `python`
+  会自动回退到 OpenCV 窗口；
+- `--headless`：不弹窗，只生成并打印脚本示教成功率。
+
+无窗口快速验证：
+
+```bash
+OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
+uv run --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
+  python scripts/view_franka_stack_demos.py --headless --episodes 2
+```
+
+当前 `StackConfig.randomize=False`，使用固定、无碰撞的初始布局，脚本示教可以稳定完成；
+`randomize=True` 会随机排列方块槽位，但当前抓取/放置路径还无法稳定覆盖所有布局
+（实测 0/2），因此演示默认使用固定布局。
+
+训练 BC / chunk-level PPO 基线：
+
+```bash
+OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
+uv run --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
+  python scripts/run_franka_stack.py \
+  --demos 50 --bc-epochs 120 --iterations 40 --eval-episodes 16
+```
+
+指标写入脚本的 `RESULTS` 路径，当前为 `scripts/results/franka/stack/metrics.json`。

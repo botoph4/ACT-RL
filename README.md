@@ -48,6 +48,29 @@ OpenCV 窗口。
 
 完整命令见 [docs/franka_lerobot.md](docs/franka_lerobot.md#查看训练结果与仿真可视化)。
 
+## Franka 三色方块堆叠
+
+脚本生成的 pick-and-place 示教可以直接在 MuJoCo 中回放，不需要训练 checkpoint：
+
+```bash
+cd /Users/xingchenli/Documents/dev/ACT-RL
+OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
+uv run --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
+  mjpython scripts/view_franka_stack_demos.py --episodes 2
+```
+
+`--episodes` 是回放数量，`--seed` 控制初始布局，`--fps` 默认 20。无窗口验证：
+
+```bash
+OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
+uv run --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
+  python scripts/view_franka_stack_demos.py --headless --episodes 2
+```
+
+当前 `StackConfig.randomize=False`（固定无碰撞布局）；`randomize=True` 的脚本示教
+尚不稳定。训练 BC/RL 用 `scripts/run_franka_stack.py`，详见
+[任务文档](docs/task_stack_blocks.md#7-运行与可视化)。
+
 ## Franka RECAP+GRPO：长时间训练与推理查看
 
 训练和查看是两个独立步骤。`view_franka_recap_grpo.py` 的 `--episodes` 只是推理回放的
@@ -198,6 +221,8 @@ ACT-RL/
     rl.py              # chunk-level PPO（actor/env 可插拔）
     recap_grpo.py      # RECAP 优势条件 + GRPO 组相对动作块精修
     franka_pick_env.py # Franka MuJoCo 环境、演示生成与向量化环境
+    franka_stack_env.py # Franka 三色方块堆叠环境
+    franka_stack_demos.py # 三色方块堆叠路径规划示教
     franka_gym.py      # Franka 的 Gymnasium 包装
     lerobot_act.py     # LeRobot 0.7 ACT 配置、BC 训练与 RL chunk actor
     act_prefix.py      # PrefixACTVAE：训练时动作前缀条件
@@ -212,6 +237,8 @@ ACT-RL/
     run_franka_act_rl.py   # Franka + 项目内 ACT + chunk-level PPO 对照
     run_recap_grpo.py      # 点质量环境 RECAP + GRPO 端到端入口
     run_franka_recap_grpo.py # Franka ACT + RECAP + GRPO
+    run_franka_stack.py      # Franka 三色方块 ACT + chunk-level PPO
+    view_franka_stack_demos.py # 三色方块脚本示教实时查看器
     monitor_recap_grpo.py  # 把训练文本日志桥接到 TensorBoard
     run_prefix_demo.py     # 训练时动作前缀条件的最小验证
     run_prefix_rollout.py  # 异步前缀执行 vs 同步 vs naive async

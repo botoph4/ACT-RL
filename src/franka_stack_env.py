@@ -41,15 +41,16 @@ class StackConfig:
     # staying physically reliable.  (Uniform sampling over a wide rectangle
     # produces many far-corner layouts where the block slips out of the
     # fingertip pads during the lift.)
-    slots: tuple[tuple[float, float], ...] = ((0.36, 0.13), (0.48, 0.13), (0.36, 0.01))
+    slots: tuple[tuple[float, float], ...] = ((0.36, 0.13), (0.36, 0.01), (0.48, 0.13))
     slot_jitter: float = 0.003
+    randomize: bool = False
     stack_xy: tuple[float, float] = (0.42, 0.07)
     stack_xy_tol: float = 0.04
     stack_persist_steps: int = 20
 
 
 def obs_dim() -> int:
-    return 7 + 1 + 3 + 3 * 3 + 3
+    return 7 + 1 + 3 + 3 * 3 + 3 + 1
 
 
 def action_dim() -> int:
@@ -96,13 +97,19 @@ class FrankaStackEnv:
         if seed is not None:
             self.rng = np.random.default_rng(seed)
         self.data.qpos[:] = self.home_qpos
-        # Shuffle which colour occupies which slot, then jitter each slot.
-        order = self.rng.permutation(len(self.cfg.slots))
+        # Optionally shuffle which colour occupies which slot and add jitter.
+        # For the BC-vs-RL baseline we keep a fixed, collision-free layout.
+        if self.cfg.randomize:
+            order = self.rng.permutation(len(self.cfg.slots))
+        else:
+            order = list(range(len(self.cfg.slots)))
         positions: list[tuple[float, float]] = []
         for k in order:
             sx, sy = self.cfg.slots[int(k)]
-            x = float(sx + self.rng.uniform(-self.cfg.slot_jitter, self.cfg.slot_jitter))
-            y = float(sy + self.rng.uniform(-self.cfg.slot_jitter, self.cfg.slot_jitter))
+            jx = self.rng.uniform(-self.cfg.slot_jitter, self.cfg.slot_jitter) if self.cfg.randomize else 0.0
+            jy = self.rng.uniform(-self.cfg.slot_jitter, self.cfg.slot_jitter) if self.cfg.randomize else 0.0
+            x = float(sx + jx)
+            y = float(sy + jy)
             positions.append((x, y))
         for name, (x, y) in zip(CUBE_NAMES, positions):
             qadr = self._cube_qposadr[name]
@@ -131,6 +138,7 @@ class FrankaStackEnv:
         return float((self.data.qpos[7] + self.data.qpos[8]) / 2.0)
 
     def observe(self) -> np.ndarray:
+        grasped_flag = 0.0 if self._grasped_name is None else 1.0
         return np.concatenate(
             [
                 self.data.qpos[0:7],
@@ -138,6 +146,7 @@ class FrankaStackEnv:
                 self.gripper_pos(),
                 *[self.cube_pos(n) for n in CUBE_NAMES],
                 np.array([*self.cfg.stack_xy, 0.06], dtype=np.float32),
+                np.array([grasped_flag], dtype=np.float32),
             ]
         ).astype(np.float32)
 
@@ -230,7 +239,7 @@ class FrankaStackEnv:
         a = np.asarray(action, dtype=np.float32)
         # Suction actuation: a[7] < 0.02 attaches the nearest block within
         # range, a[7] >= 0.02 releases whatever is currently attached.
-        if float(a[7]) < 0.02:
+        if float(a[7]) < 0.0:
             if self._grasped_name is None:
                 best, best_d = None, 0.10
                 for n in CUBE_NAMES:
@@ -287,3 +296,54 @@ class FrankaStackEnv:
             done,
             {"progress": self.progress(), "jerk": jerk, "success": self.success(), "grasped": self._grasped_name},
         )
+
+
+class FrankaStackVectorEnv:
+    """A batch of ``FrankaStackEnv`` instances for chunk-level RL rollouts."""
+
+    def __init__(self, n_envs: int = 24, config: StackConfig | None = None, seed: int = 0):
+        self.cfg = config or StackConfig()
+        self.n = n_envs
+        self.seed = seed
+        self.envs = [FrankaStackEnv(self.cfg, seed=seed + i) for i in range(n_envs)]
+        self.done = np.zeros(n_envs, dtype=bool)
+        self.t = np.zeros(n_envs, dtype=np.int64)
+        self.episodes = 0
+        self.episode_successes = 0
+
+    @property
+    def success_rate(self) -> float:
+        return self.episode_successes / max(1, self.episodes)
+
+    def reset_done(self) -> None:
+        for i in range(self.n):
+            if self.done[i]:
+                self.envs[i].reset()
+                self.done[i] = False
+                self.t[i] = 0
+
+    def observe(self) -> np.ndarray:
+        return np.stack([env.observe() for env in self.envs]).astype(np.float32)
+
+    def step(self, actions: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
+        actions = np.asarray(actions, dtype=np.float32)
+        obs = np.empty((self.n, obs_dim()), dtype=np.float32)
+        reward = np.zeros(self.n, dtype=np.float32)
+        jerk = np.zeros(self.n, dtype=np.float32)
+        progress = np.zeros(self.n, dtype=np.float32)
+        for i, env in enumerate(self.envs):
+            if self.done[i]:
+                obs[i] = env.observe()
+                progress[i] = env.progress()
+                continue
+            next_obs, rew, done, info = env.step(actions[i])
+            obs[i] = next_obs
+            reward[i] = rew
+            jerk[i] = info["jerk"]
+            progress[i] = info["progress"]
+            self.t[i] += 1
+            if done:
+                self.done[i] = True
+                self.episodes += 1
+                self.episode_successes += int(info["success"])
+        return obs, reward, self.done.copy(), {"jerk": jerk, "progress": progress}

@@ -13,7 +13,7 @@ from __future__ import annotations
 import mujoco
 import numpy as np
 
-from .franka_stack_env import CUBE_NAMES, FrankaStackEnv, StackConfig
+from .franka_stack_env import CUBE_NAMES, FrankaStackEnv, StackConfig, obs_dim
 
 
 HOME_Q = np.array([0.0, 0.3, 0.0, -1.57079, 0.0, 2.0, -0.7853])
@@ -136,7 +136,13 @@ def _servo_gripper(env, ik, desired, gripper, q_start, iters=40, k=0.5, steps_pe
             yield np.concatenate([q, [gripper]]).astype(np.float32)
 
 
-def generate_stack_demos(n_episodes=5, seed=0):
+def generate_stack_demos(n_episodes=5, seed=0, step_callback=None):
+    """Generate scripted stacking demos.
+
+    ``step_callback(env, action)`` is called after every environment step.  It
+    is used by ``view_franka_stack_demos.py`` to render the scripted trajectories
+    live; leave it as ``None`` for headless data generation.
+    """
     obs_l, chunk_l, prog_l = [], [], []
     successes = 0
     for ep in range(n_episodes):
@@ -162,6 +168,8 @@ def generate_stack_demos(n_episodes=5, seed=0):
             act_list.append(action)
             prog_list.append(env.progress())
             obs, _, _, _ = env.step(action)
+            if step_callback is not None:
+                step_callback(env, action)
 
         for name in CUBE_NAMES:
             cube = env.cube_pos(name)
@@ -170,27 +178,27 @@ def generate_stack_demos(n_episodes=5, seed=0):
             q_pre = ik.solve(np.array([cx, cy, lift_site_z]), PICK_Q)
 
             # Rise above the block, descend, then attach with the suction.
-            for a in _interp(env, q_pre, 0.04, 50):
+            for a in _interp(env, q_pre, 1.0, 50):
                 record_and_step(a)
-            for a in _interp(env, q_grasp, 0.04, 40):
+            for a in _interp(env, q_grasp, 1.0, 40):
                 record_and_step(a)
             for _ in range(5):
-                record_and_step(np.concatenate([env.data.qpos[0:7], [0.0]]).astype(np.float32))
+                record_and_step(np.concatenate([env.data.qpos[0:7], [-1.0]]).astype(np.float32))
             if not env.grasped(name):
                 print(f"  [ep {ep}] {name} grasp failed at {cube[:2]}")
                 break
 
             # Lift straight up (suction weld keeps the block rigidly attached).
-            for a in _interp(env, q_pre, 0.0, 40):
+            for a in _interp(env, q_pre, -1.0, 40):
                 record_and_step(a)
 
             # Raise to a high, safe altitude, then carry laterally above the
             # stack so the forearm never sweeps the tower below.
             q_high = ik.solve(np.array([cx, cy, carry_z]), PICK_Q)
-            for a in _interp(env, q_high, 0.0, 30):
+            for a in _interp(env, q_high, -1.0, 30):
                 record_and_step(a)
             q_carry = ik.solve(np.array([stack_x, stack_y, carry_z]), LIFT_Q)
-            for a in _interp(env, q_carry, 0.0, 60):
+            for a in _interp(env, q_carry, -1.0, 60):
                 record_and_step(a)
             if not env.grasped(name):
                 print(f"  [ep {ep}] {name} dropped during carry")
@@ -208,11 +216,11 @@ def generate_stack_demos(n_episodes=5, seed=0):
 
             # Servo the rigidly-held block to 2 mm above its support.
             target_center = support_top + env.cfg.block_half[2]
-            drop_margin = 0.0
+            drop_margin = 0.003
             q_cur = env.data.qpos[0:7].copy()
             for a in _servo_block(
                 env, ik, name, np.array([*support_xy, target_center + drop_margin]),
-                0.0, q_cur, k=0.30, steps_per=4
+                -1.0, q_cur, k=0.30, steps_per=4
             ):
                 record_and_step(a)
             q_cur = env.data.qpos[0:7].copy()
@@ -226,15 +234,15 @@ def generate_stack_demos(n_episodes=5, seed=0):
             env.data.qvel[env._cube_qveladr[name] : env._cube_qveladr[name] + 6] = 0.0
 
             # Release the suction so the block drops the final two millimetres.
-            record_and_step(np.concatenate([q_cur, [0.04]]).astype(np.float32))
+            record_and_step(np.concatenate([q_cur, [1.0]]).astype(np.float32))
 
             # Retreat straight up.
-            for a in _servo_gripper(env, ik, np.array([*support_xy, carry_z]), 0.04, q_cur, k=0.25, steps_per=3):
+            for a in _servo_gripper(env, ik, np.array([*support_xy, carry_z]), 1.0, q_cur, k=0.25, steps_per=3):
                 record_and_step(a)
 
         # Let the final stack settle so the contact predicate stabilises.
         for _ in range(40):
-            record_and_step(np.concatenate([q_up, [0.04]]).astype(np.float32))
+            record_and_step(np.concatenate([q_up, [1.0]]).astype(np.float32))
 
         ok = env.success()
         successes += int(ok)
@@ -253,7 +261,7 @@ def generate_stack_demos(n_episodes=5, seed=0):
     print(f"scripted stacking success: {successes}/{n_episodes}")
     if not obs_l:
         return (
-            np.zeros((0, 23), np.float32),
+            np.zeros((0, obs_dim()), np.float32),
             np.zeros((0, 8, 8), np.float32),
             np.asarray([], np.float32),
         )
