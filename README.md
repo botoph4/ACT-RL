@@ -18,6 +18,7 @@
 - [ACT 训练时动作前缀条件（方案二）](docs/prefix_conditioning.md)
 - [RECAP + GRPO 训练扩展](docs/recap_grpo.md)
 - [技术路线总结](docs/技术路线总结.md)
+- [新任务：Franka 三色方块堆叠](docs/task_stack_blocks.md)
 
 ## 运行
 
