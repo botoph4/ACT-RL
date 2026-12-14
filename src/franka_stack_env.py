@@ -237,6 +237,15 @@ class FrankaStackEnv:
 
     def step(self, action: np.ndarray) -> tuple[np.ndarray, float, bool, dict]:
         a = np.asarray(action, dtype=np.float32)
+        # Kinematic arm: the joints track the commanded position exactly (the
+        # position controller only does kinematics, with no gravity sag).
+        arm_q = np.clip(a[0:7], self.model.jnt_range[:7, 0], self.model.jnt_range[:7, 1])
+        self.data.qpos[0:7] = arm_q
+        self.data.qpos[7:9] = 0.04
+        self.data.qvel[:9] = 0.0
+        self.data.ctrl[:9] = np.concatenate([arm_q, [0.04]])
+        mujoco.mj_forward(self.model, self.data)
+
         # Centred suction: closing the fingers (< 0.02) attaches the nearest
         # block and pins it, upright, at the centre of the gripper between the
         # fingertips; opening releases it.
@@ -277,9 +286,6 @@ class FrankaStackEnv:
             self.data.qpos[qadr + 3 : qadr + 7] = quat
             self.data.qvel[vrad : vrad + 6] = 0.0
 
-        ctrl = np.concatenate([a[0:7], [0.04]])
-        ctrl = np.clip(ctrl, self.model.actuator_ctrlrange[:, 0], self.model.actuator_ctrlrange[:, 1])
-        self.data.ctrl[:] = ctrl
         jerk = 0.0 if self.last_action is None else float(np.linalg.norm(a - self.last_action))
         self.last_action = a.copy()
         for _ in range(self.cfg.substeps):
