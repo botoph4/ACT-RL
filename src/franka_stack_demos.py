@@ -79,6 +79,53 @@ def _hold(env, gripper, steps):
         yield np.concatenate([env.data.qpos[0:7], [gripper]]).astype(np.float32)
 
 
+def _servo_block(env, ik, name, desired, gripper, q_start, iters=40, k=0.45, steps_per=5, tol=0.002, axes=(0, 1, 2)):
+    """Yield actions that servo a held block toward ``desired`` (Cartesian).
+
+    Uses the gripper-site Jacobian while the block is held, so it is only
+    valid when the block is free in the air; run the final millimetres as a
+    small free-fall release instead of pressing the block into its support.
+    """
+    q = np.clip(np.asarray(q_start, dtype=np.float64).copy(), ik.lo, ik.hi)
+    for _ in range(iters):
+        err = (desired - env.cube_pos(name))[list(axes)]
+        if np.linalg.norm(err) < tol:
+            break
+        ik.data.qpos[:] = 0.0
+        ik.data.qpos[0:7] = q
+        ik.data.qpos[7:9] = 0.04
+        mujoco.mj_forward(ik.model, ik.data)
+        jacp = np.zeros((3, ik.model.nv))
+        jacr = np.zeros((3, ik.model.nv))
+        mujoco.mj_jacSite(ik.model, ik.data, jacp, jacr, ik.site_id)
+        J = jacp[:3, :7][list(axes)]
+        dq = J.T @ np.linalg.solve(J @ J.T + 1e-3 * np.eye(len(axes)), k * err)
+        q = np.clip(q + dq, ik.lo, ik.hi)
+        for _ in range(steps_per):
+            yield np.concatenate([q, [gripper]]).astype(np.float32)
+
+
+def _servo_gripper(env, ik, desired, gripper, q_start, iters=40, k=0.5, steps_per=5, tol=0.002):
+    """Yield actions that servo the gripper site to ``desired`` (Cartesian)."""
+    q = np.clip(np.asarray(q_start, dtype=np.float64).copy(), ik.lo, ik.hi)
+    for _ in range(iters):
+        err = desired - env.gripper_pos()
+        if np.linalg.norm(err) < tol:
+            break
+        ik.data.qpos[:] = 0.0
+        ik.data.qpos[0:7] = q
+        ik.data.qpos[7:9] = 0.04
+        mujoco.mj_forward(ik.model, ik.data)
+        jacp = np.zeros((3, ik.model.nv))
+        jacr = np.zeros((3, ik.model.nv))
+        mujoco.mj_jacSite(ik.model, ik.data, jacp, jacr, ik.site_id)
+        J = jacp[:3, :7]
+        dq = J.T @ np.linalg.solve(J @ J.T + 1e-3 * np.eye(3), k * err)
+        q = np.clip(q + dq, ik.lo, ik.hi)
+        for _ in range(steps_per):
+            yield np.concatenate([q, [gripper]]).astype(np.float32)
+
+
 def generate_stack_demos(n_episodes=5, seed=0):
     obs_l, chunk_l, prog_l = [], [], []
     successes = 0
@@ -95,11 +142,6 @@ def generate_stack_demos(n_episodes=5, seed=0):
         # far: green has no tower, red must clear green's top (0.12) and blue
         # must clear red's top (0.24).
         carry_z = {"green_box": 0.20, "red_box": 0.28, "blue_box": 0.40}
-        target_center = {
-            "green_box": env.cfg.block_half[2],
-            "red_box": 3 * env.cfg.block_half[2],
-            "blue_box": 5 * env.cfg.block_half[2],
-        }
         q_up = HOME_Q.copy()
 
         def record_and_step(action):
@@ -147,53 +189,61 @@ def generate_stack_demos(n_episodes=5, seed=0):
                 print(f"  [ep {ep}] {name} dropped during carry")
                 break
 
-            # Align the carried block directly above its support before the
-            # vertical descent.  The position controller sags, so the gripper
-            # is corrected against the observed block/support positions.
+            # Where must this block end up?  The support is the table for
+            # green and the block below for red/blue.
             below = {"green_box": None, "red_box": "green_box", "blue_box": "red_box"}[name]
-            support_xy = (
-                np.array([stack_x, stack_y], dtype=np.float64)
-                if below is None
-                else env.cube_pos(below)[:2].astype(np.float64)
-            )
-            align_xy = np.array([stack_x, stack_y], dtype=np.float64)
+            if below is None:
+                support_xy = np.array([stack_x, stack_y], dtype=np.float64)
+                support_top = 0.0
+            else:
+                support_xy = env.cube_pos(below)[:2].astype(np.float64)
+                support_top = float(env.cube_pos(below)[2]) + env.cfg.block_half[2]
+
+            # Servo the held block to just above the support (in air, where
+            # the block follows the gripper), then release with a small drop.
+            # The block hangs with a slight offset inside the gripper, so the
+            # XY target is refined against the settled block position before
+            # opening.
+            target_center = support_top + env.cfg.block_half[2]
+            drop_margin = 0.004
+            q_cur = env.data.qpos[0:7].copy()
+            desired_xy = support_xy.copy()
+
+            # First align the block horizontally at the current (high) carry
+            # height, so the later descent is purely vertical and cannot
+            # scrape the tower below.
+            cur_z = float(env.cube_pos(name)[2])
+            for a in _servo_block(
+                env, ik, name, np.array([*support_xy, cur_z]), 0.0, q_cur,
+                k=0.30, steps_per=4, axes=(0, 1)
+            ):
+                record_and_step(a)
+            q_cur = env.data.qpos[0:7].copy()
+
+            # Then lower and release a few millimetres above the support.
             for _ in range(3):
-                block_xy = env.cube_pos(name)[:2].astype(np.float64)
-                grip_xy = env.gripper_pos()[:2].astype(np.float64)
-                align_xy = support_xy + (grip_xy - block_xy)
-                q_align = ik.solve(np.array([*align_xy, carry_z[name]]), LIFT_Q)
-                for a in _interp(env, q_align, 0.0, 15):
+                for a in _servo_block(
+                    env, ik, name, np.array([*desired_xy, target_center + drop_margin]),
+                    0.0, q_cur, k=0.30, steps_per=4
+                ):
                     record_and_step(a)
+                q_cur = env.data.qpos[0:7].copy()
+                for _ in range(20):
+                    record_and_step(np.concatenate([q_cur, [0.0]]).astype(np.float32))
+                settled_xy = env.cube_pos(name)[:2]
+                desired_xy = desired_xy + (support_xy - settled_xy)
 
-            # Descend until the carried block contacts its support.
-            placed = False
-            q_last = q_carry
-            for _ in range(80):
-                site_z = float(env.gripper_pos()[2])
-                grip_target = max(target_center[name] + 0.02, site_z - 0.004)
-                q = ik.solve(np.array([*align_xy, grip_target]), LIFT_Q)
-                q_last = q
-                for a in _interp(env, q, 0.0, 8):
-                    record_and_step(a)
-                if below is None:
-                    resting = env.cube_on_table(name)
-                else:
-                    resting = env.contact_between(name, below)
-                if resting:
-                    # Settle with a short hold before releasing.
-                    for _ in range(5):
-                        record_and_step(np.concatenate([q, [0.0]]).astype(np.float32))
-                    placed = True
-                    break
-            if not placed:
-                print(f"  [ep {ep}] {name} not placed (block z={env.cube_pos(name)[2]:.4f})")
-                break
+            # Open (ramped) so the block drops the final two millimetres.
+            for g in (0.02, 0.04):
+                for _ in range(10):
+                    record_and_step(np.concatenate([q_cur, [g]]).astype(np.float32))
 
-            # Open, hold, then retreat straight up.
-            for _ in range(20):
-                record_and_step(np.concatenate([q_last, [0.04]]).astype(np.float32))
-            q_up = ik.solve(np.array([stack_x, stack_y, carry_z[name]]), LIFT_Q)
-            for a in _interp(env, q_up, 0.04, 30):
+            # Retreat straight up.
+            q_up = ik.solve(np.array([*support_xy, carry_z[name]]), LIFT_Q)
+            for a in _servo_gripper(
+                env, ik, np.array([*support_xy, carry_z[name]]), 0.04, q_cur,
+                k=0.25, steps_per=3
+            ):
                 record_and_step(a)
 
         # Let the final stack settle so the contact predicate stabilises.

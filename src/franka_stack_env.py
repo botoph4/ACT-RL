@@ -41,9 +41,9 @@ class StackConfig:
     # staying physically reliable.  (Uniform sampling over a wide rectangle
     # produces many far-corner layouts where the block slips out of the
     # fingertip pads during the lift.)
-    slots: tuple[tuple[float, float], ...] = ((0.55, 0.04), (0.61, 0.06), (0.53, 0.11))
-    slot_jitter: float = 0.004
-    stack_xy: tuple[float, float] = STACK_XY
+    slots: tuple[tuple[float, float], ...] = ((0.35, 0.13), (0.49, 0.13), (0.35, 0.01))
+    slot_jitter: float = 0.003
+    stack_xy: tuple[float, float] = (0.42, 0.07)
     stack_xy_tol: float = 0.04
     stack_persist_steps: int = 20
 
