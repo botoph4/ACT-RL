@@ -204,10 +204,10 @@ def generate_stack_demos(n_episodes=5, seed=0, step_callback=None):
 
             # Raise high, then carry laterally above the stack.
             q_high = ik.solve(np.array([cx, cy, carry_z]), PICK_Q)
-            for a in _interp(env, q_high, 0.0, 30):
+            for a in _interp(env, q_high, 0.0, 60):
                 record_and_step(a)
             q_carry = ik.solve(np.array([stack_x, stack_y, carry_z]), LIFT_Q)
-            for a in _interp(env, q_carry, 0.0, 60):
+            for a in _interp(env, q_carry, 0.0, 100):
                 record_and_step(a)
             if not env.grasped(name):
                 print(f"  [ep {ep}] {name} dropped during carry")
@@ -225,7 +225,7 @@ def generate_stack_demos(n_episodes=5, seed=0, step_callback=None):
 
             # Servo the held block to a few millimetres above its support.
             target_center = support_top + env.cfg.block_half[2]
-            drop_margin = 0.003
+            drop_margin = 0.002
             q_cur = env.data.qpos[0:7].copy()
             for a in _servo_block(
                 env, ik, name, np.array([*support_xy, target_center + drop_margin]),
@@ -238,8 +238,10 @@ def generate_stack_demos(n_episodes=5, seed=0, step_callback=None):
             for _ in range(5):
                 record_and_step(np.concatenate([q_cur, [0.04]]).astype(np.float32))
 
-            # Retreat straight up.
-            for a in _servo_gripper(env, ik, np.array([*support_xy, carry_z]), 0.04, q_cur, k=0.25, steps_per=3):
+            # Lift straight up (joint-space, no lateral sweep) before moving
+            # on to the next block.
+            q_up = ik.solve(np.array([*support_xy, carry_z]), LIFT_Q)
+            for a in _interp(env, q_up, 0.04, 60):
                 record_and_step(a)
 
         # Let the final stack settle so the contact predicate stabilises.
