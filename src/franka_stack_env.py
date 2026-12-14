@@ -26,11 +26,11 @@ STACK_ORDER = ["green_box", "red_box", "blue_box"]
 class StackConfig:
     substeps: int = 10
     max_steps: int = 600
-    cube_half: float = 0.025
+    cube_half: float = 0.035
     xy_tol: float = 0.015
     z_tol: float = 0.02
-    cube_x_range: tuple[float, float] = (0.50, 0.66)
-    cube_y_range: tuple[float, float] = (0.03, 0.13)
+    cube_x_range: tuple[float, float] = (0.53, 0.62)
+    cube_y_range: tuple[float, float] = (0.05, 0.11)
 
 
 def obs_dim() -> int:

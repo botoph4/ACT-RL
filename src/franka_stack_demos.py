@@ -73,13 +73,13 @@ def generate_stack_demos(n_episodes=5, seed=0):
         ik = StackIK(env)
         obs = env.reset()
         obs_list, act_list, prog_list = [], [], []
-        stack_x, stack_y = 0.55, 0.08
-        heights = {"green_box": 0.10, "red_box": 0.155, "blue_box": 0.21}
+        stack_x, stack_y = 0.56, 0.08
+        heights = {"green_box": 0.07, "red_box": 0.14, "blue_box": 0.21}
         for name in CUBE_NAMES:
             cube = env.cube_pos(name)
             # Approach above the cube, grasp, lift, carry above the stack target,
             # then lower and release.
-            for a in interpolate_to(env, ik, [cube[0], cube[1], 0.13], 0.04, 40):
+            for a in interpolate_to(env, ik, [cube[0], cube[1], 0.07], 0.04, 40):
                 obs_list.append(obs); act_list.append(a); prog_list.append(env.progress())
                 obs, _, _, _ = env.step(a)
             for _ in range(15):
@@ -89,10 +89,10 @@ def generate_stack_demos(n_episodes=5, seed=0):
             for a in interpolate_to(env, ik, [cube[0], cube[1], 0.20], 0.0, 40):
                 obs_list.append(obs); act_list.append(a); prog_list.append(env.progress())
                 obs, _, _, _ = env.step(a)
-            for a in interpolate_to(env, ik, [stack_x, stack_y, heights[name]], 0.0, 40):
+            for a in interpolate_to(env, ik, [stack_x, stack_y, heights[name]], 0.0, 80):
                 obs_list.append(obs); act_list.append(a); prog_list.append(env.progress())
                 obs, _, _, _ = env.step(a)
-            for _ in range(10):
+            for _ in range(25):
                 a = np.concatenate([env.data.qpos[0:7], [0.04]]).astype(np.float32)
                 obs_list.append(obs); act_list.append(a); prog_list.append(env.progress())
                 obs, _, _, _ = env.step(a)
