@@ -44,7 +44,7 @@ from src.franka_stack_env import (
 from src.rl import ChunkPPOTrainer, GaussianChunkActor
 
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent.parent
 RESULTS = ROOT / "results/franka/stack"
 RESULTS.mkdir(parents=True, exist_ok=True)
 
