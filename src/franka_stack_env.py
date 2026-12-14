@@ -32,7 +32,7 @@ class StackConfig:
     # task: the Franka fingertip pads cannot hold a short 0.07 m cube through
     # a lift (it pivots inside the gripper), while the taller block is held
     # reliably.
-    block_half: tuple[float, float, float] = (0.0125, 0.0125, 0.0125)
+    block_half: tuple[float, float, float] = (0.02, 0.02, 0.02)
     xy_tol: float = 0.015
     z_tol: float = 0.02
     # Three spawn slots inside the workspace region where the Franka gripper

@@ -22,6 +22,14 @@ HOME_Q = np.array([0.0, 0.3, 0.0, -1.57079, 0.0, 2.0, -0.7853])
 PICK_Q = np.array([0.33227, 0.4006, -0.20001, -2.08074, -0.01591, 2.31281, -0.52759])
 LIFT_Q = np.array([0.38983, 0.31166, -0.26051, -2.06726, -0.01402, 2.20828, -0.53652])
 
+# Flange-down orientation: the gripper site points straight down in world z.
+_z_axis = np.array([0.0, 0.0, -1.0])
+_x_axis = np.array([1.0, 0.0, 0.0])
+_x_axis = _x_axis - _z_axis * float(_x_axis @ _z_axis)
+_x_axis = _x_axis / np.linalg.norm(_x_axis)
+_y_axis = np.cross(_z_axis, _x_axis)
+R_DOWN = np.stack([_x_axis, _y_axis, _z_axis], axis=1)
+
 
 class StackIK:
     def __init__(self, env: FrankaStackEnv):
@@ -49,11 +57,12 @@ class StackIK:
         mujoco.mj_forward(self.model, d)
         return d.site_xpos[self.site_id].copy(), d.site_xmat[self.site_id].reshape(3, 3).copy()
 
-    def solve(self, target_p, q0):
+    def solve(self, target_p, q0, target_R=None):
         q = np.clip(np.asarray(q0, dtype=np.float64).copy(), self.lo, self.hi)
         jacp = np.zeros((3, self.model.nv))
         jacr = np.zeros((3, self.model.nv))
-        target_R = self.forward(q0)[1]
+        if target_R is None:
+            target_R = self.forward(q0)[1]
         for _ in range(80):
             p, R = self.forward(q)
             err = np.concatenate([target_p - p, self._rotvec(target_R @ R.T)])
@@ -64,6 +73,10 @@ class StackIK:
             dq = J.T @ np.linalg.solve(J @ J.T + 1e-3 * np.eye(6), err)
             q = np.clip(q + dq, self.lo, self.hi)
         return q
+
+    def solve_down(self, target_p, q0):
+        """IK to ``target_p`` with the flange pointing straight down."""
+        return self.solve(target_p, q0, target_R=R_DOWN)
 
 
 def _interp(env, q_target, gripper, steps):
@@ -143,6 +156,17 @@ def _servo_gripper(env, ik, desired, gripper, q_start, iters=40, k=0.5, steps_pe
             yield np.concatenate([q, [gripper]]).astype(np.float32)
 
 
+def _lift_cartesian_z(env, ik, target_z, gripper, q_start):
+    """Lift the gripper straight up in world z, keeping x/y fixed."""
+    xy = env.gripper_pos()[:2].copy()
+    q = np.clip(np.asarray(q_start, dtype=np.float64).copy(), ik.lo, ik.hi)
+    while env.gripper_pos()[2] < target_z - 0.003:
+        z_next = min(target_z, float(env.gripper_pos()[2]) + 0.02)
+        for a in _servo_gripper(env, ik, np.array([xy[0], xy[1], z_next]), gripper, q, k=0.3, steps_per=3):
+            yield a
+        q = env.data.qpos[0:7].copy()
+
+
 def generate_stack_demos(n_episodes=5, seed=0, step_callback=None):
     """Generate scripted stacking demos.
 
@@ -178,8 +202,8 @@ def generate_stack_demos(n_episodes=5, seed=0, step_callback=None):
         for name in CUBE_NAMES:
             cube = env.cube_pos(name)
             cx, cy = float(cube[0]), float(cube[1])
-            q_grasp = ik.solve(np.array([cx, cy, grasp_site_z]), PICK_Q)
-            q_pre = ik.solve(np.array([cx, cy, lift_site_z]), PICK_Q)
+            q_grasp = ik.solve_down(np.array([cx, cy, grasp_site_z]), PICK_Q)
+            q_pre = ik.solve_down(np.array([cx, cy, lift_site_z]), PICK_Q)
 
             # Rise above the block and descend with the fingers open.
             for a in _interp(env, q_pre, 0.04, 50):
@@ -200,10 +224,10 @@ def generate_stack_demos(n_episodes=5, seed=0, step_callback=None):
                 record_and_step(a)
 
             # Raise high, then carry laterally above the stack.
-            q_high = ik.solve(np.array([cx, cy, carry_z]), PICK_Q)
+            q_high = ik.solve_down(np.array([cx, cy, carry_z]), PICK_Q)
             for a in _interp(env, q_high, 0.0, 60):
                 record_and_step(a)
-            q_carry = ik.solve(np.array([stack_x, stack_y, carry_z]), LIFT_Q)
+            q_carry = ik.solve_down(np.array([stack_x, stack_y, carry_z]), LIFT_Q)
             for a in _interp(env, q_carry, 0.0, 100):
                 record_and_step(a)
             if not env.grasped(name):
@@ -237,13 +261,12 @@ def generate_stack_demos(n_episodes=5, seed=0, step_callback=None):
 
             # Lift straight up (joint-space, no lateral sweep) before moving
             # on to the next block.
-            q_up = ik.solve(np.array([*support_xy, carry_z]), LIFT_Q)
-            for a in _interp(env, q_up, 0.04, 60):
+            for a in _lift_cartesian_z(env, ik, carry_z, 0.04, q_cur):
                 record_and_step(a)
 
         # Let the final stack settle so the contact predicate stabilises.
         for _ in range(40):
-            record_and_step(np.concatenate([q_up, [0.04]]).astype(np.float32))
+            record_and_step(np.concatenate([env.data.qpos[0:7], [0.04]]).astype(np.float32))
 
         ok = env.success()
         successes += int(ok)
