@@ -159,9 +159,9 @@ def generate_stack_demos(n_episodes=5, seed=0, step_callback=None):
         obs_list, act_list, prog_list = [], [], []
 
         stack_x, stack_y = env.cfg.stack_xy
-        # Real fingertip grasp: the pads pinch the cube's sides around its
-        # centre so the block is held between the fingers.
-        grasp_site_z = env.cfg.block_half[2] + 0.005
+        # Centred suction: the block is attached upright at the centre of the
+        # gripper, between the fingertips.
+        grasp_site_z = 2.0 * env.cfg.block_half[2] + 0.02
         lift_site_z = 0.18
         carry_z = 0.30
         q_up = HOME_Q.copy()
@@ -187,14 +187,11 @@ def generate_stack_demos(n_episodes=5, seed=0, step_callback=None):
             for a in _interp(env, q_grasp, 0.04, 40):
                 record_and_step(a)
 
-            # Close the fingers and confirm a two-pad, centred grasp.
-            grasp_steps = 0
-            for _ in range(30):
+            # Close the fingers to engage the suction (the env snaps the
+            # block to the gripper centre).
+            for _ in range(5):
                 record_and_step(np.concatenate([env.data.qpos[0:7], [0.0]]).astype(np.float32))
-                grasp_steps = grasp_steps + 1 if env.grasped(name) else 0
-                if grasp_steps >= 2:
-                    break
-            if grasp_steps < 2:
+            if not env.grasped(name):
                 print(f"  [ep {ep}] {name} grasp failed at {cube[:2]}")
                 break
 
