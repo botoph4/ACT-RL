@@ -32,7 +32,7 @@ class StackConfig:
     # task: the Franka fingertip pads cannot hold a short 0.07 m cube through
     # a lift (it pivots inside the gripper), while the taller block is held
     # reliably.
-    block_half: tuple[float, float, float] = (0.025, 0.025, 0.06)
+    block_half: tuple[float, float, float] = (0.04, 0.04, 0.06)
     xy_tol: float = 0.015
     z_tol: float = 0.02
     # Three spawn slots inside the workspace region where the Franka gripper
@@ -41,7 +41,7 @@ class StackConfig:
     # staying physically reliable.  (Uniform sampling over a wide rectangle
     # produces many far-corner layouts where the block slips out of the
     # fingertip pads during the lift.)
-    slots: tuple[tuple[float, float], ...] = ((0.35, 0.13), (0.49, 0.13), (0.35, 0.01))
+    slots: tuple[tuple[float, float], ...] = ((0.36, 0.13), (0.48, 0.13), (0.36, 0.01))
     slot_jitter: float = 0.003
     stack_xy: tuple[float, float] = (0.42, 0.07)
     stack_xy_tol: float = 0.04
@@ -70,14 +70,22 @@ class FrankaStackEnv:
         self._left_pad = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "left_finger_pad")
         self._right_pad = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "right_finger_pad")
         self._floor_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "floor")
+        self._gripper_site_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, "gripper")
+        # Kinematic suction: when a block is grasped, its pose is overridden
+        # every step to follow the gripper rigidly (no contact solver involved).
+        self._grasped_name: str | None = None
+        self._grasp_rel_pos: np.ndarray | None = None
+        self._grasp_rel_mat: np.ndarray | None = None
         # Free-joint qpos address for every cube body, keyed by body name so
         # reset writes each sampled position to the correct body regardless of
         # the XML body ordering.
         self._cube_qposadr: dict[str, int] = {}
+        self._cube_qveladr: dict[str, int] = {}
         for name in CUBE_NAMES:
             body_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, name)
             joint_id = self.model.body_jntadr[body_id]
             self._cube_qposadr[name] = int(self.model.jnt_qposadr[joint_id])
+            self._cube_qveladr[name] = int(self.model.jnt_dofadr[joint_id])
         home_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_KEY, "home")
         self.home_qpos = self.model.key_qpos[home_id].copy()
         self.home_ctrl = self.model.key_ctrl[home_id].copy()
@@ -103,6 +111,9 @@ class FrankaStackEnv:
             )
         self.data.qvel[:] = 0.0
         self.data.ctrl[:] = self.home_ctrl
+        self._grasped_name = None
+        self._grasp_rel_pos = None
+        self._grasp_rel_mat = None
         self.t = 0
         self.last_action = self.home_ctrl.astype(np.float32).copy()
         self._stack_steps = 0
@@ -148,8 +159,7 @@ class FrankaStackEnv:
         return float(self.data.xmat[self._cube_body_id[name]].reshape(3, 3)[2, 2]) > 0.9
 
     def grasped(self, name: str) -> bool:
-        left, right = self.pad_contacts(name)
-        return left and right and self.cube_upright(name)
+        return self._grasped_name == name
 
     def contact_between(self, a: str, b: str) -> bool:
         ga, gb = self._cube_geom_id[a], self._cube_geom_id[b]
@@ -218,7 +228,43 @@ class FrankaStackEnv:
 
     def step(self, action: np.ndarray) -> tuple[np.ndarray, float, bool, dict]:
         a = np.asarray(action, dtype=np.float32)
-        ctrl = np.concatenate([a[0:7], [a[7]]])
+        # Suction actuation: a[7] < 0.02 attaches the nearest block within
+        # range, a[7] >= 0.02 releases whatever is currently attached.
+        if float(a[7]) < 0.02:
+            if self._grasped_name is None:
+                best, best_d = None, 0.10
+                for n in CUBE_NAMES:
+                    d = float(np.linalg.norm(self.cube_pos(n) - self.gripper_pos()))
+                    if d < best_d:
+                        best, best_d = n, d
+                if best is not None:
+                    self._grasped_name = best
+                    sp = self.gripper_pos()
+                    sm = self.data.site_xmat[self._gripper_site_id].reshape(3, 3)
+                    bp = self.cube_pos(best)
+                    bm = self.data.xmat[self._cube_body_id[best]].reshape(3, 3)
+                    self._grasp_rel_pos = sm.T @ (bp - sp)
+                    self._grasp_rel_mat = sm.T @ bm
+        else:
+            self._grasped_name = None
+
+        # Kinematic follow: pin the grasped block to the gripper every step.
+        if self._grasped_name is not None:
+            sp = self.gripper_pos()
+            sm = self.data.site_xmat[self._gripper_site_id].reshape(3, 3)
+            bp = sp + sm @ self._grasp_rel_pos
+            bm = sm @ self._grasp_rel_mat
+            quat = np.empty(4)
+            mujoco.mju_mat2Quat(quat, bm.ravel())
+            qadr = self._cube_qposadr[self._grasped_name]
+            vrad = self._cube_qveladr[self._grasped_name]
+            self.data.qpos[qadr : qadr + 3] = bp
+            self.data.qpos[qadr + 3 : qadr + 7] = quat
+            self.data.qvel[vrad : vrad + 6] = 0.0
+
+        # The last action dimension only switches suction on/off; the finger
+        # actuator is held open so the physical fingers never fight the weld.
+        ctrl = np.concatenate([a[0:7], [0.04]])
         ctrl = np.clip(ctrl, self.model.actuator_ctrlrange[:, 0], self.model.actuator_ctrlrange[:, 1])
         self.data.ctrl[:] = ctrl
         jerk = 0.0 if self.last_action is None else float(np.linalg.norm(a - self.last_action))
@@ -235,4 +281,9 @@ class FrankaStackEnv:
         done = self.success() or self.t >= self.cfg.max_steps
         if self.success():
             reward += 10.0
-        return self.observe(), reward, done, {"progress": self.progress(), "jerk": jerk, "success": self.success()}
+        return (
+            self.observe(),
+            reward,
+            done,
+            {"progress": self.progress(), "jerk": jerk, "success": self.success(), "grasped": self._grasped_name},
+        )

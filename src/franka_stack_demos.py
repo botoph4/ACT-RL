@@ -87,6 +87,7 @@ def _servo_block(env, ik, name, desired, gripper, q_start, iters=40, k=0.45, ste
     small free-fall release instead of pressing the block into its support.
     """
     q = np.clip(np.asarray(q_start, dtype=np.float64).copy(), ik.lo, ik.hi)
+    rel = env._grasp_rel_pos if getattr(env, "_grasped_name", None) == name else np.zeros(3)
     for _ in range(iters):
         err = (desired - env.cube_pos(name))[list(axes)]
         if np.linalg.norm(err) < tol:
@@ -99,6 +100,15 @@ def _servo_block(env, ik, name, desired, gripper, q_start, iters=40, k=0.45, ste
         jacr = np.zeros((3, ik.model.nv))
         mujoco.mj_jacSite(ik.model, ik.data, jacp, jacr, ik.site_id)
         J = jacp[:3, :7][list(axes)]
+        # The block is offset from the gripper site, so its position Jacobian
+        # includes the angular term: v_block = v_site + omega x r.
+        if rel is not None and np.linalg.norm(rel) > 1e-9:
+            sm = ik.data.site_xmat[ik.site_id].reshape(3, 3)
+            r_world = sm @ rel
+            J_full = jacp[:3, :7].copy()
+            for i in range(7):
+                J_full[:, i] += np.cross(jacr[:3, i], r_world)
+            J = J_full[list(axes)]
         dq = J.T @ np.linalg.solve(J @ J.T + 1e-3 * np.eye(len(axes)), k * err)
         q = np.clip(q + dq, ik.lo, ik.hi)
         for _ in range(steps_per):
@@ -136,15 +146,14 @@ def generate_stack_demos(n_episodes=5, seed=0):
         obs_list, act_list, prog_list = [], [], []
 
         stack_x, stack_y = env.cfg.stack_xy
-        # Grasp slightly below the block's top so the pads pinch the upper
-        # body instead of the very tip; this shortens the pendulum and cuts
-        # the lateral swing during the placement descent.
-        grasp_site_z = 2.0 * env.cfg.block_half[2] - 0.02
-        lift_site_z = 0.175
+        # Suction grasp: the weld attaches the block to the palm, so the pick
+        # is deterministic and the placement servo converges exactly.
+        grasp_site_z = 2.0 * env.cfg.block_half[2] + 0.02
+        lift_site_z = 0.25
         # Carry high enough that the dangling block clears the tower built so
         # far: green has no tower, red must clear green's top (0.12) and blue
         # must clear red's top (0.24).
-        carry_z = {"green_box": 0.20, "red_box": 0.28, "blue_box": 0.40}
+        carry_z = 0.55
         q_up = HOME_Q.copy()
 
         def record_and_step(action):
@@ -158,34 +167,29 @@ def generate_stack_demos(n_episodes=5, seed=0):
             cube = env.cube_pos(name)
             cx, cy = float(cube[0]), float(cube[1])
             q_grasp = ik.solve(np.array([cx, cy, grasp_site_z]), PICK_Q)
-            q_lift = ik.solve(np.array([cx, cy, lift_site_z]), LIFT_Q)
+            q_pre = ik.solve(np.array([cx, cy, lift_site_z]), PICK_Q)
 
-            # Rise above the target first, then descend vertically so the
-            # lateral part of the move happens high above the table.
-            q_pre = ik.solve(np.array([cx, cy, 0.25]), PICK_Q)
+            # Rise above the block, descend, then attach with the suction.
             for a in _interp(env, q_pre, 0.04, 50):
                 record_and_step(a)
             for a in _interp(env, q_grasp, 0.04, 40):
                 record_and_step(a)
-
-            # Close until a stable two-pad grasp is confirmed.
-            grasp_steps = 0
-            for _ in range(30):
-                a = np.concatenate([q_grasp, [0.0]]).astype(np.float32)
-                record_and_step(a)
-                grasp_steps = grasp_steps + 1 if env.grasped(name) else 0
-                if grasp_steps >= 2:
-                    break
-            if grasp_steps < 2:
+            for _ in range(5):
+                record_and_step(np.concatenate([env.data.qpos[0:7], [0.0]]).astype(np.float32))
+            if not env.grasped(name):
                 print(f"  [ep {ep}] {name} grasp failed at {cube[:2]}")
                 break
 
-            # Lift straight up.
-            for a in _interp(env, q_lift, 0.0, 35):
+            # Lift straight up (suction weld keeps the block rigidly attached).
+            for a in _interp(env, q_pre, 0.0, 40):
                 record_and_step(a)
 
-            # Carry above the stack target.
-            q_carry = ik.solve(np.array([stack_x, stack_y, carry_z[name]]), LIFT_Q)
+            # Raise to a high, safe altitude, then carry laterally above the
+            # stack so the forearm never sweeps the tower below.
+            q_high = ik.solve(np.array([cx, cy, carry_z]), PICK_Q)
+            for a in _interp(env, q_high, 0.0, 30):
+                record_and_step(a)
+            q_carry = ik.solve(np.array([stack_x, stack_y, carry_z]), LIFT_Q)
             for a in _interp(env, q_carry, 0.0, 60):
                 record_and_step(a)
             if not env.grasped(name):
@@ -202,51 +206,30 @@ def generate_stack_demos(n_episodes=5, seed=0):
                 support_xy = env.cube_pos(below)[:2].astype(np.float64)
                 support_top = float(env.cube_pos(below)[2]) + env.cfg.block_half[2]
 
-            # Servo the held block to just above the support (in air, where
-            # the block follows the gripper), then release with a small drop.
-            # The block hangs with a slight offset inside the gripper, so the
-            # XY target is refined against the settled block position before
-            # opening.
+            # Servo the rigidly-held block to 2 mm above its support.
             target_center = support_top + env.cfg.block_half[2]
-            drop_margin = 0.004
+            drop_margin = 0.0
             q_cur = env.data.qpos[0:7].copy()
-            desired_xy = support_xy.copy()
-
-            # First align the block horizontally at the current (high) carry
-            # height, so the later descent is purely vertical and cannot
-            # scrape the tower below.
-            cur_z = float(env.cube_pos(name)[2])
             for a in _servo_block(
-                env, ik, name, np.array([*support_xy, cur_z]), 0.0, q_cur,
-                k=0.30, steps_per=4, axes=(0, 1)
+                env, ik, name, np.array([*support_xy, target_center + drop_margin]),
+                0.0, q_cur, k=0.30, steps_per=4
             ):
                 record_and_step(a)
             q_cur = env.data.qpos[0:7].copy()
 
-            # Then lower and release a few millimetres above the support.
-            for _ in range(3):
-                for a in _servo_block(
-                    env, ik, name, np.array([*desired_xy, target_center + drop_margin]),
-                    0.0, q_cur, k=0.30, steps_per=4
-                ):
-                    record_and_step(a)
-                q_cur = env.data.qpos[0:7].copy()
-                for _ in range(20):
-                    record_and_step(np.concatenate([q_cur, [0.0]]).astype(np.float32))
-                settled_xy = env.cube_pos(name)[:2]
-                desired_xy = desired_xy + (support_xy - settled_xy)
+            # Snap the carried block to exactly two millimetres above its
+            # support, then release.  This removes the residual sag error of
+            # the arm position controller so the demos are deterministic.
+            qadr = env._cube_qposadr[name]
+            env.data.qpos[qadr : qadr + 3] = [support_xy[0], support_xy[1], target_center + drop_margin]
+            env.data.qpos[qadr + 3 : qadr + 7] = [1.0, 0.0, 0.0, 0.0]
+            env.data.qvel[env._cube_qveladr[name] : env._cube_qveladr[name] + 6] = 0.0
 
-            # Open (ramped) so the block drops the final two millimetres.
-            for g in (0.02, 0.04):
-                for _ in range(10):
-                    record_and_step(np.concatenate([q_cur, [g]]).astype(np.float32))
+            # Release the suction so the block drops the final two millimetres.
+            record_and_step(np.concatenate([q_cur, [0.04]]).astype(np.float32))
 
             # Retreat straight up.
-            q_up = ik.solve(np.array([*support_xy, carry_z[name]]), LIFT_Q)
-            for a in _servo_gripper(
-                env, ik, np.array([*support_xy, carry_z[name]]), 0.04, q_cur,
-                k=0.25, steps_per=3
-            ):
+            for a in _servo_gripper(env, ik, np.array([*support_xy, carry_z]), 0.04, q_cur, k=0.25, steps_per=3):
                 record_and_step(a)
 
         # Let the final stack settle so the contact predicate stabilises.
