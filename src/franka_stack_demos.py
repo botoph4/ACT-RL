@@ -79,9 +79,19 @@ def generate_stack_demos(n_episodes=5, seed=0):
             cube = env.cube_pos(name)
             # Approach above the cube, grasp, lift, carry above the stack target,
             # then lower and release.
-            for a in interpolate_to(env, ik, [cube[0], cube[1], 0.07], 0.04, 40):
+            approach_p = np.array([cube[0], cube[1], 0.07])
+            for a in interpolate_to(env, ik, approach_p, 0.04, 40):
                 obs_list.append(obs); act_list.append(a); prog_list.append(env.progress())
                 obs, _, _, _ = env.step(a)
+            # Center the cube between the two finger pads before closing.
+            corrected = approach_p
+            for _ in range(3):
+                R = env.data.xmat[env._hand_id].reshape(3, 3)
+                rel = R.T @ (env.cube_pos(name) - env.data.xpos[env._hand_id])
+                corrected = corrected + R[:, 1] * rel[1] + R[:, 0] * rel[0]
+                for a in interpolate_to(env, ik, corrected, 0.04, 25):
+                    obs_list.append(obs); act_list.append(a); prog_list.append(env.progress())
+                    obs, _, _, _ = env.step(a)
             for _ in range(15):
                 a = np.concatenate([env.data.qpos[0:7], [0.0]]).astype(np.float32)
                 obs_list.append(obs); act_list.append(a); prog_list.append(env.progress())
