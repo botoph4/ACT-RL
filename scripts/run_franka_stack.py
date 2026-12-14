@@ -87,7 +87,7 @@ def train_act(obs, chunks, progress, device, epochs):
             # Joints are regressed with MSE; the suction dim uses BCE against
             # attach=1 / release=0 so the bimodal signal is learned sharply.
             joints_mse = nn.functional.mse_loss(recon[..., :7], c[..., :7])
-            gripper_target = ((1.0 - c[..., 7:8]) / 2.0).clamp(0.0, 1.0)
+            gripper_target = (c[..., 7:8] / 0.04).clamp(0.0, 1.0)
             gripper_bce = 5.0 * nn.functional.binary_cross_entropy_with_logits(
                 gripper_logit, gripper_target
             )
@@ -217,7 +217,9 @@ def main():
         )
         # Tighten exploration around the BC mean for a stable first RL run.
         with torch.no_grad():
-            trainer.actor.log_std.copy_(torch.full((ACTION_DIM,), np.log(args.init_std)))
+            std = torch.full((ACTION_DIM,), np.log(args.init_std))
+            std[7] = np.log(max(2e-3, args.init_std / 10.0))
+            trainer.actor.log_std.copy_(std)
 
         print("chunk-level PPO post-training...")
         rl_curve = []

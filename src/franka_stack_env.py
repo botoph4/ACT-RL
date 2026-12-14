@@ -25,7 +25,7 @@ STACK_XY = (0.56, 0.08)
 
 @dataclass
 class StackConfig:
-    substeps: int = 10
+    substeps: int = 5
     max_steps: int = 600
     # Half-extents of each block (x, y, z).  The blocks are intentionally the
     # same tall 0.05 x 0.05 x 0.12 geometry as the proven single-cube pick

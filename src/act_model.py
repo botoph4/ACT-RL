@@ -75,7 +75,7 @@ class ACTVAE(nn.Module):
         if self.gripper_head is not None:
             joints = self.head(out)
             gripper_logit = self.gripper_head(out)
-            gripper_action = 1.0 - 2.0 * torch.sigmoid(gripper_logit)
+            gripper_action = 0.04 * torch.sigmoid(gripper_logit)
             return torch.cat([joints, gripper_action], dim=-1)
         return self.head(out)  # [B, K, A]
 

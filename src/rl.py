@@ -43,6 +43,8 @@ class GaussianChunkActor(nn.Module):
         self.step_emb = nn.Parameter(act.step_emb.detach().clone())
         self.dec = copy.deepcopy(act.dec)
         self.head = copy.deepcopy(act.head)
+        self.gripper_head = copy.deepcopy(act.gripper_head) if act.gripper_head is not None else None
+        self.split_gripper = act.split_gripper
         self.latent_dim = act.mu.out_features
         self.hidden_dim = act.step_emb.shape[-1]
         self.action_dim = act.action_dim
@@ -60,6 +62,9 @@ class GaussianChunkActor(nn.Module):
         queries = self.step_emb.unsqueeze(0) + cond.unsqueeze(1)
         out = self.dec(queries)
         actions = self.head(out)
+        if self.gripper_head is not None:
+            gripper = 0.04 * torch.sigmoid(self.gripper_head(out))
+            actions = torch.cat([actions, gripper], dim=-1)
         if self.ref_mean_fn is not None and self.max_deviation is not None:
             with torch.no_grad():
                 reference = self.ref_mean_fn(obs)
