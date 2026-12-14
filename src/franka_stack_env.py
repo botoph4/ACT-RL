@@ -32,7 +32,7 @@ class StackConfig:
     # task: the Franka fingertip pads cannot hold a short 0.07 m cube through
     # a lift (it pivots inside the gripper), while the taller block is held
     # reliably.
-    block_half: tuple[float, float, float] = (0.04, 0.04, 0.06)
+    block_half: tuple[float, float, float] = (0.0125, 0.0125, 0.0125)
     xy_tol: float = 0.015
     z_tol: float = 0.02
     # Three spawn slots inside the workspace region where the Franka gripper
@@ -168,7 +168,17 @@ class FrankaStackEnv:
         return float(self.data.xmat[self._cube_body_id[name]].reshape(3, 3)[2, 2]) > 0.9
 
     def grasped(self, name: str) -> bool:
-        return self._grasped_name == name
+        left, right = self.pad_contacts(name)
+        if not (left and right) or not self.cube_upright(name):
+            return False
+        rotation = self.data.xmat[self._hand_id].reshape(3, 3)
+        rel = rotation.T @ (self.cube_pos(name) - self.data.xpos[self._hand_id])
+        gap = float(self.data.qpos[7] + self.data.qpos[8])
+        return (
+            abs(rel[1]) < 0.006
+            and abs(rel[0]) < 0.010
+            and 0.02 < gap < 0.055
+        )
 
     def contact_between(self, a: str, b: str) -> bool:
         ga, gb = self._cube_geom_id[a], self._cube_geom_id[b]
@@ -237,49 +247,20 @@ class FrankaStackEnv:
 
     def step(self, action: np.ndarray) -> tuple[np.ndarray, float, bool, dict]:
         a = np.asarray(action, dtype=np.float32)
-        # Suction actuation: a[7] < 0.02 attaches the nearest block within
-        # range, a[7] >= 0.02 releases whatever is currently attached.
-        if float(a[7]) < 0.0:
-            if self._grasped_name is None:
-                best, best_d = None, 0.10
-                for n in CUBE_NAMES:
-                    d = float(np.linalg.norm(self.cube_pos(n) - self.gripper_pos()))
-                    if d < best_d:
-                        best, best_d = n, d
-                if best is not None:
-                    self._grasped_name = best
-                    sp = self.gripper_pos()
-                    sm = self.data.site_xmat[self._gripper_site_id].reshape(3, 3)
-                    bp = self.cube_pos(best)
-                    bm = self.data.xmat[self._cube_body_id[best]].reshape(3, 3)
-                    self._grasp_rel_pos = sm.T @ (bp - sp)
-                    self._grasp_rel_mat = sm.T @ bm
-        else:
-            self._grasped_name = None
-
-        # Kinematic follow: pin the grasped block to the gripper every step.
-        if self._grasped_name is not None:
-            sp = self.gripper_pos()
-            sm = self.data.site_xmat[self._gripper_site_id].reshape(3, 3)
-            bp = sp + sm @ self._grasp_rel_pos
-            bm = sm @ self._grasp_rel_mat
-            quat = np.empty(4)
-            mujoco.mju_mat2Quat(quat, bm.ravel())
-            qadr = self._cube_qposadr[self._grasped_name]
-            vrad = self._cube_qveladr[self._grasped_name]
-            self.data.qpos[qadr : qadr + 3] = bp
-            self.data.qpos[qadr + 3 : qadr + 7] = quat
-            self.data.qvel[vrad : vrad + 6] = 0.0
-
-        # The last action dimension only switches suction on/off; the finger
-        # actuator is held open so the physical fingers never fight the weld.
-        ctrl = np.concatenate([a[0:7], [0.04]])
+        # Real fingertip grasp: the last action dimension is the finger
+        # opening command (0.04 = open, 0.0 = closed around the block).
+        ctrl = np.concatenate([a[0:7], [a[7]]])
         ctrl = np.clip(ctrl, self.model.actuator_ctrlrange[:, 0], self.model.actuator_ctrlrange[:, 1])
         self.data.ctrl[:] = ctrl
         jerk = 0.0 if self.last_action is None else float(np.linalg.norm(a - self.last_action))
         self.last_action = a.copy()
         for _ in range(self.cfg.substeps):
             mujoco.mj_step(self.model, self.data)
+        self._grasped_name = None
+        for n in CUBE_NAMES:
+            if self.grasped(n):
+                self._grasped_name = n
+                break
         if self.stacked():
             self._stack_steps += 1
         else:
