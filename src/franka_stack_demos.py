@@ -222,7 +222,7 @@ def generate_stack_demos(n_episodes=5, seed=0, step_callback=None):
 
             # Servo the held block to a few millimetres above its support.
             target_center = support_top + env.cfg.block_half[2]
-            drop_margin = 0.002
+            drop_margin = 0.0
             q_cur = env.data.qpos[0:7].copy()
             for a in _servo_block(
                 env, ik, name, np.array([*support_xy, target_center + drop_margin]),
@@ -231,7 +231,7 @@ def generate_stack_demos(n_episodes=5, seed=0, step_callback=None):
                 record_and_step(a)
             q_cur = env.data.qpos[0:7].copy()
 
-            # Open the fingers so the block drops the final two millimetres.
+            # Open the fingers to release the block (already in contact).
             for _ in range(5):
                 record_and_step(np.concatenate([q_cur, [0.04]]).astype(np.float32))
 
