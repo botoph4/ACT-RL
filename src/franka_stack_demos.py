@@ -135,11 +135,11 @@ def _servo_block(env, ik, name, desired, gripper, q_start, iters=40, k=0.45, ste
             yield np.concatenate([q, [gripper]]).astype(np.float32)
 
 
-def _servo_gripper(env, ik, desired, gripper, q_start, iters=40, k=0.5, steps_per=5, tol=0.002):
+def _servo_gripper(env, ik, desired, gripper, q_start, iters=40, k=0.5, steps_per=5, tol=0.002, axes=(0, 1, 2)):
     """Yield actions that servo the gripper site to ``desired`` (Cartesian)."""
     q = np.clip(np.asarray(q_start, dtype=np.float64).copy(), ik.lo, ik.hi)
     for _ in range(iters):
-        err = desired - env.gripper_pos()
+        err = (desired - env.gripper_pos())[list(axes)]
         if np.linalg.norm(err) < tol:
             break
         ik.data.qpos[:] = 0.0
@@ -149,22 +149,34 @@ def _servo_gripper(env, ik, desired, gripper, q_start, iters=40, k=0.5, steps_pe
         jacp = np.zeros((3, ik.model.nv))
         jacr = np.zeros((3, ik.model.nv))
         mujoco.mj_jacSite(ik.model, ik.data, jacp, jacr, ik.site_id)
-        J = jacp[:3, :7]
-        dq = J.T @ np.linalg.solve(J @ J.T + 1e-3 * np.eye(3), k * err)
+        J = jacp[:3, :7][list(axes)]
+        dq = J.T @ np.linalg.solve(J @ J.T + 1e-3 * np.eye(len(axes)), k * err)
         q = np.clip(q + dq, ik.lo, ik.hi)
         for _ in range(steps_per):
             yield np.concatenate([q, [gripper]]).astype(np.float32)
 
 
-def _lift_cartesian_z(env, ik, target_z, gripper, q_start):
-    """Lift the gripper straight up in world z, keeping x/y fixed."""
+def _move_cartesian_z(env, ik, target_z, gripper, q_start, dz=0.05, k=0.4, steps_per=2, max_steps=60, hold_xy=True):
+    """Move the gripper in world z; ``hold_xy`` also servo-corrects x/y drift."""
     xy = env.gripper_pos()[:2].copy()
     q = np.clip(np.asarray(q_start, dtype=np.float64).copy(), ik.lo, ik.hi)
-    while env.gripper_pos()[2] < target_z - 0.003:
-        z_next = min(target_z, float(env.gripper_pos()[2]) + 0.02)
-        for a in _servo_gripper(env, ik, np.array([xy[0], xy[1], z_next]), gripper, q, k=0.3, steps_per=3):
+    for _ in range(max_steps):
+        err = target_z - env.gripper_pos()[2]
+        if abs(err) <= 0.004:
+            break
+        z_next = env.gripper_pos()[2] + float(np.clip(err, -dz, dz))
+        axes = (0, 1, 2) if hold_xy else (2,)
+        for a in _servo_gripper(env, ik, np.array([xy[0], xy[1], z_next]), gripper, q, k=k, steps_per=steps_per, axes=axes):
             yield a
         q = env.data.qpos[0:7].copy()
+
+
+def _move_cartesian_xy(env, ik, target_xy, gripper, q_start, k=0.45, steps_per=3):
+    """Move the gripper in x/y at a fixed z (horizontal, high-altitude move)."""
+    z = float(env.gripper_pos()[2])
+    q = np.clip(np.asarray(q_start, dtype=np.float64).copy(), ik.lo, ik.hi)
+    for a in _servo_gripper(env, ik, np.array([target_xy[0], target_xy[1], z]), gripper, q, k=k, steps_per=steps_per):
+        yield a
 
 
 def generate_stack_demos(n_episodes=5, seed=0, step_callback=None):
@@ -186,9 +198,7 @@ def generate_stack_demos(n_episodes=5, seed=0, step_callback=None):
         # Centred suction: the block is attached upright at the centre of the
         # gripper, between the fingertips.
         grasp_site_z = 2.0 * env.cfg.block_half[2] + 0.02
-        lift_site_z = 0.18
-        carry_z = 0.30
-        q_up = HOME_Q.copy()
+        travel_z = 0.30
 
         def record_and_step(action):
             nonlocal obs
@@ -202,33 +212,32 @@ def generate_stack_demos(n_episodes=5, seed=0, step_callback=None):
         for name in CUBE_NAMES:
             cube = env.cube_pos(name)
             cx, cy = float(cube[0]), float(cube[1])
-            q_grasp = ik.solve_down(np.array([cx, cy, grasp_site_z]), PICK_Q)
-            q_pre = ik.solve_down(np.array([cx, cy, lift_site_z]), PICK_Q)
 
-            # Rise above the block and descend with the fingers open.
-            for a in _interp(env, q_pre, 0.04, 50):
+            # Lateral move above the block, then a vertical Cartesian-z
+            # descent.  Each waypoint is a flange-down IK pose, so the
+            # gripper site x/y stays fixed during the vertical phases.
+            q_lat = ik.solve_down(np.array([cx, cy, travel_z]), PICK_Q)
+            for a in _interp(env, q_lat, 0.04, 25):
                 record_and_step(a)
-            for a in _interp(env, q_grasp, 0.04, 40):
+            q_grasp = ik.solve_down(np.array([cx, cy, grasp_site_z]), PICK_Q)
+            for a in _interp(env, q_grasp, 0.04, 20):
                 record_and_step(a)
 
             # Close the fingers to engage the suction (the env snaps the
             # block to the gripper centre).
-            for _ in range(5):
+            for _ in range(3):
                 record_and_step(np.concatenate([env.data.qpos[0:7], [0.0]]).astype(np.float32))
             if not env.grasped(name):
                 print(f"  [ep {ep}] {name} grasp failed at {cube[:2]}")
                 break
 
-            # Lift straight up.
-            for a in _interp(env, q_pre, 0.0, 40):
+            # Vertical lift to the travel height.
+            for a in _interp(env, q_lat, 0.0, 25):
                 record_and_step(a)
 
-            # Raise high, then carry laterally above the stack.
-            q_high = ik.solve_down(np.array([cx, cy, carry_z]), PICK_Q)
-            for a in _interp(env, q_high, 0.0, 60):
-                record_and_step(a)
-            q_carry = ik.solve_down(np.array([stack_x, stack_y, carry_z]), LIFT_Q)
-            for a in _interp(env, q_carry, 0.0, 100):
+            # Lateral move above the stack.
+            q_carry = ik.solve_down(np.array([stack_x, stack_y, travel_z]), LIFT_Q)
+            for a in _interp(env, q_carry, 0.0, 35):
                 record_and_step(a)
             if not env.grasped(name):
                 print(f"  [ep {ep}] {name} dropped during carry")
@@ -250,18 +259,18 @@ def generate_stack_demos(n_episodes=5, seed=0, step_callback=None):
             q_cur = env.data.qpos[0:7].copy()
             for a in _servo_block(
                 env, ik, name, np.array([*support_xy, target_center + drop_margin]),
-                0.0, q_cur, k=0.30, steps_per=4
+                0.0, q_cur, k=0.40, steps_per=3
             ):
                 record_and_step(a)
             q_cur = env.data.qpos[0:7].copy()
 
             # Open the fingers to release the block (already in contact).
-            for _ in range(5):
+            for _ in range(3):
                 record_and_step(np.concatenate([q_cur, [0.04]]).astype(np.float32))
 
-            # Lift straight up (joint-space, no lateral sweep) before moving
-            # on to the next block.
-            for a in _lift_cartesian_z(env, ik, carry_z, 0.04, q_cur):
+            # Vertical lift to the travel height.
+            q_up = ik.solve_down(np.array([*support_xy, travel_z]), LIFT_Q)
+            for a in _interp(env, q_up, 0.04, 25):
                 record_and_step(a)
 
         # Let the final stack settle so the contact predicate stabilises.

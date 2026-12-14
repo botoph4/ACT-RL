@@ -252,12 +252,14 @@ class FrankaStackEnv:
                     sp = self.gripper_pos()
                     sm = self.data.site_xmat[self._gripper_site_id].reshape(3, 3)
                     cup_len = self.cfg.block_half[2] + 0.02
-                    bp = sp + sm[:, 2] * cup_len
+                    # Hang the block straight down in the world (upright),
+                    # independent of any residual gripper tilt.
+                    bp = sp - np.array([0.0, 0.0, cup_len])
                     qadr = self._cube_qposadr[best]
                     self.data.qpos[qadr : qadr + 3] = bp
                     self.data.qpos[qadr + 3 : qadr + 7] = [1.0, 0.0, 0.0, 0.0]
                     self._grasp_rel_pos = sm.T @ (bp - sp)
-                    self._grasp_rel_mat = sm.T
+                    self._grasp_rel_mat = sm.T @ np.eye(3)
         else:
             self._grasped_name = None
 
