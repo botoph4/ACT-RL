@@ -136,7 +136,10 @@ def generate_stack_demos(n_episodes=5, seed=0):
         obs_list, act_list, prog_list = [], [], []
 
         stack_x, stack_y = env.cfg.stack_xy
-        grasp_site_z = 2.0 * env.cfg.block_half[2] + 0.005
+        # Grasp slightly below the block's top so the pads pinch the upper
+        # body instead of the very tip; this shortens the pendulum and cuts
+        # the lateral swing during the placement descent.
+        grasp_site_z = 2.0 * env.cfg.block_half[2] - 0.02
         lift_site_z = 0.175
         # Carry high enough that the dangling block clears the tower built so
         # far: green has no tower, red must clear green's top (0.12) and blue
