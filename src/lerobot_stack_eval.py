@@ -1,0 +1,226 @@
+"""Evaluation helpers for the LeRobot 0.7 wrist-camera stacking ACT-RL model."""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+
+from lerobot.policies.act.modeling_act import ACTPolicy
+from lerobot.utils.constants import OBS_ENV_STATE, OBS_STATE
+
+from .franka_stack_env import (
+    FrankaStackEnv,
+    StackConfig,
+    WristCameraRenderer,
+    load_stack_model,
+)
+from .lerobot_stack_act import (
+    ENV_STATE_DIM,
+    EXEC,
+    IMAGE_KEY,
+    PROGRESS_KEY,
+    ROBOT_STATE_DIM,
+    LeRobotWristChunkActor,
+    WristProgressHead,
+    build_stack_act_config,
+    make_reference_mean,
+    raw_obs_to_policy_batch,
+    unscale_actions,
+)
+
+
+@torch.inference_mode()
+def evaluate_policy(
+    mean_fn,
+    progress_head,
+    *,
+    config: StackConfig,
+    image_size: int,
+    device: str,
+    n_episodes: int,
+    seed: int = 1000,
+) -> dict[str, float]:
+    """Run deterministic chunked inference and collect task/smoothness metrics."""
+    if n_episodes < 1:
+        return {}
+
+    model = load_stack_model()
+    successes = 0
+    steps_all: list[int] = []
+    success_steps: list[int] = []
+    cmd_vels: list[float] = []
+    cmd_accs: list[float] = []
+    cmd_jerks: list[float] = []
+    joint_cmd_vels: list[float] = []
+    joint_cmd_accs: list[float] = []
+    joint_cmd_jerks: list[float] = []
+    qvels: list[float] = []
+    qaccs: list[float] = []
+    max_qvels: list[float] = []
+    progress_errors: list[float] = []
+    final_progress: list[float] = []
+    wall_time_total = 0.0
+    steps_total = 0
+
+    for i in range(n_episodes):
+        # A fresh renderer per episode prevents MuJoCo's internal offscreen
+        # state from leaking across resets and making repeated seeds diverge.
+        renderer = WristCameraRenderer(model, size=image_size)
+        try:
+            env = FrankaStackEnv(config, seed=seed + i, model=model)
+            obs = env.reset(seed=seed + i)
+            done = False
+            steps = 0
+            cmd_vel_sum = cmd_acc_sum = cmd_jerk_sum = 0.0
+            joint_cmd_vel_sum = joint_cmd_acc_sum = joint_cmd_jerk_sum = 0.0
+            qvel_sum = qacc_sum = max_qvel = 0.0
+            progress_sum = 0.0
+            progress_count = 0
+            started = time.perf_counter()
+
+            while not done and steps < config.max_steps:
+                rgb = renderer.render(env.data)
+                image = torch.from_numpy(rgb.transpose(2, 0, 1)).float().unsqueeze(0) / 255.0
+                raw_obs = {
+                    OBS_STATE: torch.from_numpy(obs[:ROBOT_STATE_DIM]).float().unsqueeze(0),
+                    OBS_ENV_STATE: torch.from_numpy(
+                        obs[ROBOT_STATE_DIM : ROBOT_STATE_DIM + ENV_STATE_DIM]
+                    ).float().unsqueeze(0),
+                    IMAGE_KEY: image,
+                    PROGRESS_KEY: torch.tensor([[env.progress()]], dtype=torch.float32),
+                }
+                policy_batch = raw_obs_to_policy_batch(raw_obs, device=device)
+                chunk_scaled = mean_fn(policy_batch)[0, :EXEC]
+                chunk_raw = unscale_actions(chunk_scaled).cpu().numpy()
+
+                head_obs = {key: value.to(device) for key, value in raw_obs.items()}
+                pred_progress = float(progress_head(head_obs).item())
+                progress_sum += abs(pred_progress - env.progress())
+                progress_count += 1
+
+                for k in range(EXEC):
+                    if done or steps >= config.max_steps:
+                        break
+                    obs, _, done, info = env.step(chunk_raw[k])
+                    steps += 1
+                    cmd_vel_sum += float(info["command_vel_norm"])
+                    cmd_acc_sum += float(info["command_acc_norm"])
+                    cmd_jerk_sum += float(info["command_jerk_norm"])
+                    joint_cmd_vel_sum += float(info["joint_command_vel_norm"])
+                    joint_cmd_acc_sum += float(info["joint_command_acc_norm"])
+                    joint_cmd_jerk_sum += float(info["joint_command_jerk_norm"])
+                    qvel_sum += float(info["qvel_norm"])
+                    qacc_sum += float(info["qacc_norm"])
+                    max_qvel = max(max_qvel, float(info["qvel_norm"]))
+
+            elapsed = time.perf_counter() - started
+            wall_time_total += elapsed
+            steps_total += steps
+            ok = env.success()
+            successes += int(ok)
+            steps_all.append(steps)
+            if ok:
+                success_steps.append(steps)
+            cmd_vels.append(cmd_vel_sum / max(1, steps))
+            cmd_accs.append(cmd_acc_sum / max(1, steps))
+            cmd_jerks.append(cmd_jerk_sum / max(1, steps))
+            joint_cmd_vels.append(joint_cmd_vel_sum / max(1, steps))
+            joint_cmd_accs.append(joint_cmd_acc_sum / max(1, steps))
+            joint_cmd_jerks.append(joint_cmd_jerk_sum / max(1, steps))
+            qvels.append(qvel_sum / max(1, steps))
+            qaccs.append(qacc_sum / max(1, steps))
+            max_qvels.append(max_qvel)
+            progress_errors.append(progress_sum / max(1, progress_count))
+            final_progress.append(env.progress())
+        finally:
+            renderer.close()
+
+    return {
+        "success_rate": successes / n_episodes,
+        "mean_steps": float(np.mean(steps_all)),
+        "mean_success_steps": float(np.mean(success_steps)) if success_steps else float("nan"),
+        "mean_command_vel": float(np.mean(cmd_vels)),
+        "mean_command_acc": float(np.mean(cmd_accs)),
+        "mean_command_jerk": float(np.mean(cmd_jerks)),
+        "mean_joint_command_vel": float(np.mean(joint_cmd_vels)),
+        "mean_joint_command_acc": float(np.mean(joint_cmd_accs)),
+        "mean_joint_command_jerk": float(np.mean(joint_cmd_jerks)),
+        "mean_joint_vel": float(np.mean(qvels)),
+        "mean_joint_acc": float(np.mean(qaccs)),
+        "max_joint_vel": float(np.mean(max_qvels)),
+        "progress_mae": float(np.mean(progress_errors)),
+        "final_progress": float(np.mean(final_progress)),
+        "wall_steps_per_second": steps_total / max(1e-6, wall_time_total),
+        "wall_time_s": wall_time_total,
+    }
+
+
+def selection_score(metrics: dict[str, float] | None) -> float:
+    """Success dominates; smoothness and speed break ties before progress."""
+    if not metrics:
+        return float("-inf")
+    return (
+        100.0 * metrics["success_rate"]
+        - 0.2 * metrics["mean_steps"]
+        - 100.0 * metrics["mean_joint_command_jerk"]
+        - 0.01 * metrics["mean_joint_acc"]
+        - 1.0 * metrics["progress_mae"]
+    )
+
+
+def load_stack_checkpoint(
+    checkpoint_path: str | Path,
+    *,
+    device: str | torch.device = "cpu",
+) -> dict[str, Any]:
+    """Load policy, progress head, and optional RL actor from one checkpoint."""
+    checkpoint = torch.load(checkpoint_path, map_location=device)
+    checkpoint_config = checkpoint.get("config", {})
+    image_size = int(checkpoint_config.get("image_size", 64))
+    use_env_state = bool(checkpoint_config.get("use_env_state", True))
+    use_vae = bool(checkpoint_config.get("use_vae", True))
+
+    policy_config = build_stack_act_config(
+        device=str(device),
+        image_size=image_size,
+        use_env_state=use_env_state,
+        use_vae=use_vae,
+    )
+    policy = ACTPolicy(policy_config).to(device)
+    policy.load_state_dict(checkpoint["policy"])
+    policy.eval()
+    reference_mean = make_reference_mean(policy, device=device)
+
+    progress_head = WristProgressHead(use_env_state=use_env_state).to(device)
+    if "progress_head" in checkpoint:
+        progress_head.load_state_dict(checkpoint["progress_head"])
+    progress_head.eval()
+
+    actor = None
+    if "actor" in checkpoint:
+        rl_config = checkpoint.get("rl_config", {})
+        actor = LeRobotWristChunkActor(
+            policy,
+            device=device,
+            init_std=float(rl_config.get("init_std", 0.003)),
+            gripper_std=float(rl_config.get("gripper_std", 0.02)),
+            ref_mean_fn=reference_mean,
+            joint_max_deviation=float(rl_config.get("max_deviation", 0.006)),
+            gripper_max_deviation=float(rl_config.get("gripper_max_deviation", 0.08)),
+        ).to(device)
+        actor.load_state_dict(checkpoint["actor"])
+        actor.eval()
+
+    return {
+        "checkpoint": checkpoint,
+        "policy": policy,
+        "reference_mean": reference_mean,
+        "progress_head": progress_head,
+        "actor": actor,
+        "image_size": image_size,
+        "use_env_state": use_env_state,
+    }

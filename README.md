@@ -6,7 +6,8 @@
 2. 在推理时输出一个 0–1 的 `progress`（任务完成度）状态标志；
 3. 用 `progress` 标志把多个子任务串成长程任务。
 
-当前仓库是研究脚手架与设计文档，不承诺可训练的最终模型。请先阅读：
+当前仓库包含可训练研究脚手架与本地仿真验证结果；结果只对应文中指定的仿真配置和评测集，
+不等同于真机部署能力。请先阅读：
 
 - [可行性分析](docs/feasibility.md)
 - [技术设计](docs/design.md)
@@ -19,6 +20,7 @@
 - [RECAP + GRPO 训练扩展](docs/recap_grpo.md)
 - [技术路线总结](docs/技术路线总结.md)
 - [新任务：Franka 三色方块堆叠](docs/task_stack_blocks.md)
+- [Franka 腕部相机 + LeRobot 0.7 数据 + ACT-RL](docs/stack_lerobot_act_rl.md)
 
 ## 运行
 
@@ -59,7 +61,7 @@ uv run --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
   mjpython scripts/view_franka_stack_demos.py --episodes 2
 ```
 
-`--episodes` 是回放数量，`--seed` 控制初始布局，`--fps` 默认 20。无窗口验证：
+`--episodes` 是回放数量，`--seed` 控制初始布局，`--fps` 默认 40。无窗口验证：
 
 ```bash
 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
@@ -67,9 +69,32 @@ uv run --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
   python scripts/view_franka_stack_demos.py --headless --episodes 2
 ```
 
-当前 `StackConfig.randomize=False`（固定无碰撞布局）；`randomize=True` 的脚本示教
-尚不稳定。训练 BC/RL 用 `scripts/run_franka_stack.py`，详见
-[任务文档](docs/task_stack_blocks.md#7-运行与可视化)。
+当前脚本示教每局都执行完整的绿→红→蓝堆叠；随机槽位与抖动配置下实测 20/20 成功，
+且抓取/放置全过程保持法兰竖直向下。LeRobot 0.7 腕部相机数据集与 ACT-RL 训练：
+
+```bash
+# 1. 采集完整示教（40 Hz，关节角 + 腕部相机 + progress）
+OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
+uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
+  python scripts/record_franka_stack_lerobot.py \
+  --episodes 20 --image-size 128 --randomize \
+  --output results/franka/stack_lerobot/dataset --overwrite
+
+# 2. BC + ACT-RL 训练（自动优先使用 MPS）
+OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
+uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
+  python scripts/run_franka_stack_lerobot_rl.py
+
+# 3. 查看世界视角 + 腕部相机推理
+OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
+uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
+  python scripts/view_franka_stack_lerobot_rl.py \
+  --checkpoint results/franka/stack_lerobot/rl/checkpoint.pt \
+  --policy act_rl_single_pass --episodes 3
+```
+
+完整数据字段、训练奖励、评估结果和限制见
+[腕部相机 ACT-RL 文档](docs/stack_lerobot_act_rl.md)。
 
 ## Franka RECAP+GRPO：长时间训练与推理查看
 

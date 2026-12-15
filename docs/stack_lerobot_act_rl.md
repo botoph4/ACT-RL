@@ -1,0 +1,211 @@
+# Franka 三色方块：腕部相机、LeRobot 0.7 数据与 ACT-RL
+
+本页对应当前三色方块堆叠实验：不做课程学习，每局都执行完整的
+`绿 → 红 → 蓝` 全流程；采集关节角与腕部相机画面，按 LeRobot 0.7 数据集格式保存，
+然后训练图像条件 ACT 与 chunk-level RL 后处理。
+
+## 1. 环境与完整示教
+
+- 方块：三个 0.04 m 立方体（红、绿、蓝），目标是从下到上绿、红、蓝。
+- 初始位置：每个 episode 随机排列三个槽位并加入小抖动；槽位仍限制在工作空间内。
+- 控制：7 个关节位置目标 + 1 个夹爪命令，40 Hz（MuJoCo `dt=0.005 s`，`substeps=5`）。
+- 夹取：运动学中心吸附，方块跟随夹爪几何中心；`action[7] < 0.02` 夹取，`>= 0.02` 释放。
+- 姿态：全过程法兰竖直向下；yaw 与 Panda home 姿态对齐，不额外做 90° 手腕旋转。
+- 运动：抓取、抬升、横移、放置均为笛卡尔直线，IK 使用上一路点的 q seed 保持同一分支。
+- 无课程学习：每个 episode 从第一块绿色开始，一直执行到第三块蓝色堆叠稳定。
+
+与旧示教相比，当前生成器去掉了无意义的重复保持帧，并消除了下降阶段突然切换 IK 分支的
+大跳变：
+
+| 示教指标 | 旧版 | 当前版 |
+| --- | ---: | ---: |
+| 每局控制步数 | 约 406 | 约 229 |
+| 最大单步关节目标跳变 | 1.88 rad | 0.134 rad |
+| 相同观测对应冲突动作的分组 | 12 | 0 |
+
+脚本示教在 20 个随机布局上实测 20/20 成功。
+
+## 2. 腕部相机
+
+相机挂在 Panda `hand` body 上，参数为：
+
+```xml
+<camera name="wrist" pos="0.055 0 0.035"
+        quat="0.191519 0.680676 0.680676 0.191519" fovy="75"/>
+```
+
+视野同时包含左右夹指和夹爪下方的方块；抓取与放置阶段图像见
+`results/franka/stack_lerobot/wrist_preview.png`。
+
+仓库不提交被 `.gitignore` 忽略的 `mujoco_menagerie` 目录，因此
+`src/franka_stack_env.py` 会在加载场景时检查 `wrist` 相机；如果本地 XML 没有该相机，
+就通过 MuJoCo `MjSpec` 在运行时注入同一组参数。这样干净签出后也能复现相机与数据格式。
+
+MuJoCo 的离屏 `Renderer` 在跨 episode 复用时可能保留内部场景状态，导致同一 seed 的图像
+和动作出现细微差异。因此采集、评估和查看器都按 episode 创建/关闭独立 renderer。
+
+## 3. LeRobot 0.7 数据集
+
+数据用 `LeRobotDataset.create()` 创建，配置为 `fps=40`、`robot_type="franka"`、
+`use_videos=True`。每帧由以下字段组成：
+
+| 字段 | 形状 | 含义 |
+| --- | --- | --- |
+| `observation.state` | `(8,)` | 7 个机器人关节角 + 夹指当前开度 |
+| `observation.environment_state` | `(16,)` | 夹爪 xyz (3) + 三块方块 xyz (9) + 堆叠目标 xyz (3) + 抓取标志 (1) |
+| `observation.images.wrist` | 视频 `(128,128,3)` | 夹爪末端腕部相机 RGB |
+| `observation.progress` | `(1,)` | 完成度标签：0 / 0.3 / 0.6 / 1.0 |
+| `action` | `(8,)` | 7 关节目标 + 夹爪命令（0=夹取，0.04=释放） |
+| `task` | 字符串 | 三色堆叠任务描述 |
+
+当前正式数据集位于 `results/franka/stack_lerobot/dataset/`：
+
+- 20 个全流程成功 episode；
+- 4,627 帧，40 Hz；
+- 视频由 H.264 编码，`LeRobotDataset` 重读得到 `(3,128,128)` 的 `[0,1]` 浮点图像；
+- 帧图像在 `env.step(action)` 之前渲染，保证图像、关节观测与动作严格对齐。
+
+复现采集：
+
+```bash
+cd /Users/xingchenli/Documents/dev/ACT-RL
+UV_OFFLINE=1 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
+uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
+  python scripts/record_franka_stack_lerobot.py \
+  --episodes 20 --seed 0 --image-size 128 --randomize \
+  --output results/franka/stack_lerobot/dataset --overwrite
+```
+
+## 4. ACT 与 RL 后训练
+
+### 4.1 ACT 行为克隆
+
+- 直接使用 LeRobot 0.7 的 `ACTPolicy`：ResNet18 视觉骨干 + Transformer encoder/decoder + CVAE；
+- 输入：`observation.state`、腕部图像、可选 `observation.environment_state`；
+- 输出：8 步动作 chunk，实际执行前 6 步；
+- 动作记录保持物理单位；训练时把夹爪 `[0,0.04]` 乘以 25 放大到 `[0,1]`，推理时反缩放并截断；
+- 图像使用 ImageNet 均值/方差归一化；本地存在 ResNet18 缓存权重时自动使用，离线环境回退到随机初始化；
+- 默认 30 epoch BC。最终 BC 模型在 16 个未见随机布局上成功率 100%。
+
+`observation.environment_state` 是仿真器的特权信息。当前实验保留它以便在网络规模较小时
+稳定学习逆运动学；若要把策略直接迁移到真机，应通过视觉/状态估计替换这个字段，或学习
+仅使用关节与腕部相机的学生策略。
+
+### 4.2 Progress 头
+
+`WristProgressHead` 是小卷积网络 + MLP + sigmoid，输出 `[0,1]` 完成度。它使用与主策略
+一致的腕部图像、关节状态和可选环境状态，不使用未来信息。当前数据集上的 MAE 约为 0.011，
+闭环 rollout 上的平均 MAE 约为 0.036。
+
+### 4.3 Chunk-level PPO
+
+1. 将训练好的 BC ACT 深拷贝为高斯 chunk actor，每个 6 步 chunk 作为一次决策；
+2. 冻结的 BC 模型作为行为先验，对 actor 均值施加逐元素硬约束：
+   关节 ±0.006 rad，夹爪缩放空间 ±0.08（约 0.0032 m）；
+3. Critic 只在 RL 训练期存在，输入为关节、仿真环境状态和真实 progress，不进入部署 checkpoint；
+4. 奖励包含：
+   - 每步时间成本（鼓励更快完成）；
+   - 8 维命令 jerk（夹爪缩放到 `[0,1]`；也可用 `--reward-joint-jerk` 只惩罚 7 个机械臂关节），
+     以及关节速度/加速度；
+   - 阶段 progress 增量；
+   - 三块堆叠成功奖励；
+   - 偏离冻结 BC 均值的惩罚。
+5. 先训练 Critic 多步，再用更新后的价值函数重新计算 GAE 优势，避免小批量下 PPO 被错误
+   Critic 带偏；
+6. 用 40 个 chunk（约 240 控制步，覆盖一整局）的长时域 rollout 计算 GAE；
+7. 每个评估点计算成功、速度、平滑度和 progress 的联合指标，保存最佳 actor；训练退化时
+   回滚到最佳检查点。
+
+### 4.4 推理模式
+
+- `act_rl`：安全 clamp 模式。推理时同时运行 actor 与冻结 BC 参考模型，把均值约束在 BC
+  附近，稳定性最好，但需要两次前向；
+- `act_rl_single_pass`：单前向模式。直接使用 actor 输出，不运行参考模型，适合低延迟部署。
+
+## 5. 当前结果
+
+以下结果来自 `scripts/evaluate_franka_stack_lerobot_rl.py` 在 CPU 上对 16 个未见随机布局
+（seed 1000–1015）的确定性评估，完整 JSON 见
+`results/franka/stack_lerobot/rl/metrics.json`：
+
+| 指标 | ACT BC | ACT-RL（clamp） | ACT-RL（单前向） |
+| --- | ---: | ---: | ---: |
+| 成功率 | 100% | 100% | 100% |
+| 平均步数 | 196.06 | 195.94 | 195.63 |
+| 关节命令 jerk（不含夹爪） | 0.04031 | **0.03875** | 0.03935 |
+| 关节加速度均值 | 44.37 | **43.03** | 43.44 |
+| progress MAE | 0.03831 | **0.03624** | 0.03720 |
+| 推理吞吐（steps/s，参考） | 423 | 330 | 421 |
+
+解读：
+
+- 三种策略都保持 100% 完整堆叠成功率；
+- clamp 版在平滑度和 progress 精度上最好，但双前向降低了推理吞吐；
+- 单前向版去掉了参考模型开销，吞吐接近 BC，同时仍比 BC 更平滑、更快、progress 更准；
+- 当前 RL 的步数提升较小（约 0.1–0.2%），而平滑度与 progress 改善更稳定。这个任务上
+  BC 基线本身已经很快，RL 的主要收益是细化执行轨迹而不是大幅改变任务节奏。
+
+## 6. 运行命令
+
+### 训练
+
+```bash
+cd /Users/xingchenli/Documents/dev/ACT-RL
+UV_OFFLINE=1 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
+uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
+  python scripts/run_franka_stack_lerobot_rl.py \
+  --dataset results/franka/stack_lerobot/dataset \
+  --output results/franka/stack_lerobot/rl
+```
+
+脚本会自动优先选择 MPS；也可传 `--device cpu`。只做 BC/评估时传
+`--rl-iterations 0`；从已有 checkpoint 继续 RL 时分别使用 `--init-checkpoint` 和
+`--init-actor-checkpoint`。
+
+### 评估
+
+```bash
+UV_OFFLINE=1 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
+uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
+  python scripts/evaluate_franka_stack_lerobot_rl.py \
+  --checkpoint results/franka/stack_lerobot/rl/checkpoint.pt \
+  --policies act,act_rl,act_rl_single_pass \
+  --episodes 16 --device cpu
+```
+
+### 可视化
+
+```bash
+UV_OFFLINE=1 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
+uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
+  python scripts/view_franka_stack_lerobot_rl.py \
+  --checkpoint results/franka/stack_lerobot/rl/checkpoint.pt \
+  --policy act_rl_single_pass --episodes 3
+```
+
+窗口左侧是 MuJoCo 世界视角，右侧是策略实际使用的腕部相机，顶部叠加实际/预测 progress。
+
+### 测试
+
+```bash
+UV_OFFLINE=1 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
+uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
+  python scripts/test_stack_lerobot.py
+```
+
+## 7. 结果文件
+
+```text
+results/franka/stack_lerobot/
+  record_summary.json          # 数据集与相机采集摘要
+  wrist_preview.png            # 抓取/放三个阶段腕部图像
+  dataset/                     # LeRobot 0.7 正式数据集
+  bc/
+    checkpoint.pt              # 训练后的 BC ACT + progress 头
+    metrics.json               # BC 训练与 MPS 评估
+  rl/
+    checkpoint.pt              # BC 参考模型 + ACT-RL actor + progress 头
+    metrics.json               # CPU 16 个未见布局的最终对比
+    eval_cpu_16.json           # 评估脚本原始输出
+    train_metrics.json         # 训练过程与 MPS 评估原始输出
+```

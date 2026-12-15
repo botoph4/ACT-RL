@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Evaluate a trained LeRobot wrist-camera stacking ACT-RL checkpoint.
+
+Examples::
+
+    OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
+    uv run --offline --project /path/to/lerobot-v0.7 --with mujoco \
+        python scripts/evaluate_franka_stack_lerobot_rl.py \
+        --checkpoint results/franka/stack_lerobot/rl/checkpoint.pt \
+        --episodes 16 --device cpu
+"""
+
+from __future__ import annotations
+
+import os
+
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import torch
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from src.franka_stack_env import StackConfig
+from src.lerobot_stack_eval import evaluate_policy, load_stack_checkpoint
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=ROOT / "results/franka/stack_lerobot/rl/checkpoint.pt",
+    )
+    parser.add_argument(
+        "--policies",
+        default="act,act_rl,act_rl_single_pass",
+        help="comma-separated subset of act,act_rl,act_rl_single_pass",
+    )
+    parser.add_argument("--episodes", type=int, default=16)
+    parser.add_argument("--seed", type=int, default=1000)
+    parser.add_argument("--device", default="auto", choices=["auto", "cpu", "mps", "cuda"])
+    parser.add_argument("--randomize", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="JSON output path (default: <checkpoint dir>/eval_metrics.json)",
+    )
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    if args.device == "auto":
+        device = (
+            "mps"
+            if torch.backends.mps.is_available()
+            else ("cuda" if torch.cuda.is_available() else "cpu")
+        )
+    else:
+        device = args.device
+    if device == "cpu":
+        torch.set_num_threads(1)
+    print(f"device: {device}")
+
+    bundle = load_stack_checkpoint(args.checkpoint, device=device)
+    actor = bundle["actor"]
+    policies = [item.strip() for item in args.policies.split(",") if item.strip()]
+    results: dict[str, dict[str, float]] = {}
+    cfg = StackConfig(randomize=args.randomize)
+    for policy_name in policies:
+        if policy_name == "act":
+            mean_fn = bundle["reference_mean"]
+        elif policy_name == "act_rl":
+            if actor is None:
+                raise ValueError("Checkpoint has no actor for act_rl")
+            actor.ref_mean_fn = bundle["reference_mean"]
+            mean_fn = actor.mean
+        elif policy_name == "act_rl_single_pass":
+            if actor is None:
+                raise ValueError("Checkpoint has no actor for act_rl_single_pass")
+            actor.ref_mean_fn = None
+            mean_fn = actor.mean
+        else:
+            raise ValueError(f"Unknown policy {policy_name!r}")
+        metrics = evaluate_policy(
+            mean_fn,
+            bundle["progress_head"],
+            config=cfg,
+            image_size=bundle["image_size"],
+            device=device,
+            n_episodes=args.episodes,
+            seed=args.seed,
+        )
+        results[policy_name] = metrics
+        print(policy_name, metrics)
+
+    output = args.output or (args.checkpoint.parent / "eval_metrics.json")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "checkpoint": str(args.checkpoint),
+        "device": device,
+        "episodes": args.episodes,
+        "seed": args.seed,
+        "randomize": args.randomize,
+        "image_size": bundle["image_size"],
+        "results": results,
+    }
+    output.write_text(json.dumps(payload, indent=2, ensure_ascii=False))
+    print("wrote", output)
+
+
+if __name__ == "__main__":
+    main()

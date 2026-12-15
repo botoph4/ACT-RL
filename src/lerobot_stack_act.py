@@ -1,0 +1,610 @@
+"""LeRobot 0.7 ACT-RL building blocks for wrist-camera block stacking.
+
+The policy consumes the recorded LeRobot modalities:
+
+* ``observation.state``: 7 joint positions + finger opening;
+* ``observation.images.wrist``: wrist RGB image;
+* optionally ``observation.environment_state``: simulator geometry state.
+
+Actions remain in the dataset's physical units during recording.  For
+optimization, the binary gripper command ``[0, 0.04]`` is scaled to ``[0, 1]``
+so that its loss receives the same order of magnitude as joint targets.  The
+inverse scaling is applied before every simulator step.
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch import nn
+from torch.distributions import Normal
+
+from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature
+from lerobot.datasets.lerobot_dataset import LeRobotDataset
+from lerobot.policies.act.configuration_act import ACTConfig
+from lerobot.policies.act.modeling_act import ACTPolicy
+from lerobot.utils.constants import ACTION, OBS_ENV_STATE, OBS_IMAGES, OBS_STATE
+
+
+IMAGE_KEY = "observation.images.wrist"
+PROGRESS_KEY = "observation.progress"
+
+ROBOT_STATE_DIM = 8  # 7 arm joints + finger opening
+ENV_STATE_DIM = 16  # gripper (3) + blocks (9) + stack target (3) + grasped (1)
+ACTION_DIM = 8
+CHUNK = 8
+EXEC = 6
+GRIPPER_SCALE = 25.0
+
+STATE_SCALE = torch.tensor([1.0] * 7 + [GRIPPER_SCALE], dtype=torch.float32)
+ACTION_SCALE = torch.tensor([1.0] * 7 + [GRIPPER_SCALE], dtype=torch.float32)
+IMAGE_MEAN = torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32).view(1, 3, 1, 1)
+IMAGE_STD = torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32).view(1, 3, 1, 1)
+
+
+def _cached_resnet18_weights() -> str | None:
+    cache = Path(torch.hub.get_dir()) / "checkpoints" / "resnet18-f37072fd.pth"
+    return "ResNet18_Weights.IMAGENET1K_V1" if cache.exists() else None
+
+
+def build_stack_act_config(
+    device: str = "cpu",
+    image_size: int = 64,
+    use_env_state: bool = True,
+    use_vae: bool = True,
+    dim_model: int = 128,
+    n_encoder_layers: int = 2,
+    n_heads: int = 4,
+    dim_feedforward: int = 512,
+    learning_rate: float = 3e-4,
+) -> ACTConfig:
+    input_features = {
+        OBS_STATE: PolicyFeature(FeatureType.STATE, (ROBOT_STATE_DIM,)),
+        IMAGE_KEY: PolicyFeature(FeatureType.VISUAL, (3, image_size, image_size)),
+    }
+    if use_env_state:
+        input_features[OBS_ENV_STATE] = PolicyFeature(FeatureType.ENV, (ENV_STATE_DIM,))
+    return ACTConfig(
+        n_obs_steps=1,
+        chunk_size=CHUNK,
+        n_action_steps=EXEC,
+        input_features=input_features,
+        output_features={ACTION: PolicyFeature(FeatureType.ACTION, (ACTION_DIM,))},
+        normalization_mapping={
+            "VISUAL": NormalizationMode.IDENTITY,
+            "STATE": NormalizationMode.IDENTITY,
+            "ENV": NormalizationMode.IDENTITY,
+            "ACTION": NormalizationMode.IDENTITY,
+        },
+        vision_backbone="resnet18",
+        pretrained_backbone_weights=_cached_resnet18_weights(),
+        dim_model=dim_model,
+        n_heads=n_heads,
+        dim_feedforward=dim_feedforward,
+        n_encoder_layers=n_encoder_layers,
+        n_decoder_layers=1,
+        use_vae=use_vae,
+        latent_dim=8,
+        n_vae_encoder_layers=2,
+        kl_weight=1.0,
+        dropout=0.0,
+        optimizer_lr=learning_rate,
+        optimizer_lr_backbone=min(learning_rate, 1e-4),
+        optimizer_weight_decay=1e-4,
+        device=device,
+    )
+
+
+def _as_tensor(value: Any, device: str | torch.device) -> torch.Tensor:
+    if torch.is_tensor(value):
+        tensor = value
+    else:
+        tensor = torch.as_tensor(value)
+    return tensor.to(device=device)
+
+
+def raw_obs_to_policy_batch(
+    raw_obs: dict[str, Any],
+    *,
+    device: str | torch.device = "cpu",
+    actions: Any | None = None,
+    action_is_pad: Any | None = None,
+) -> dict[str, torch.Tensor]:
+    """Convert recorded physical observations into the policy input domain."""
+    state = _as_tensor(raw_obs[OBS_STATE], device).float().clone()
+    if state.ndim != 2 or state.shape[-1] != ROBOT_STATE_DIM:
+        raise ValueError(f"Expected state (B, {ROBOT_STATE_DIM}), got {tuple(state.shape)}")
+    state = state * STATE_SCALE.to(state.device)
+
+    image = _as_tensor(raw_obs[IMAGE_KEY], device)
+    if image.dtype == torch.uint8:
+        image = image.float() / 255.0
+    else:
+        image = image.float()
+    image = (image - IMAGE_MEAN.to(image.device)) / IMAGE_STD.to(image.device)
+
+    batch: dict[str, torch.Tensor] = {
+        OBS_STATE: state,
+        IMAGE_KEY: image,
+        OBS_IMAGES: [image],
+    }
+    if OBS_ENV_STATE in raw_obs and raw_obs[OBS_ENV_STATE] is not None:
+        batch[OBS_ENV_STATE] = _as_tensor(raw_obs[OBS_ENV_STATE], device).float()
+
+    if actions is not None:
+        act = _as_tensor(actions, device).float().clone()
+        act = act * ACTION_SCALE.to(act.device)
+        batch[ACTION] = act
+        if action_is_pad is None:
+            action_is_pad = torch.zeros(act.shape[:2], dtype=torch.bool, device=act.device)
+        batch["action_is_pad"] = _as_tensor(action_is_pad, device).bool()
+    return batch
+
+
+def unscale_actions(scaled_actions: torch.Tensor) -> torch.Tensor:
+    """Convert policy-scale actions back to physical joint and gripper targets."""
+    raw = scaled_actions.clone()
+    raw[..., 7] = (raw[..., 7] / GRIPPER_SCALE).clamp(0.0, 0.04)
+    return raw
+
+
+@dataclass
+class StackDatasetArrays:
+    states: torch.Tensor
+    env_states: torch.Tensor
+    images: torch.Tensor  # uint8 NCHW
+    progress: torch.Tensor
+    actions: torch.Tensor
+    chunk_indices: torch.Tensor
+    chunk_mask: torch.Tensor
+    episode_lengths: list[int]
+    fps: int
+    image_size: int
+    episode_count: int
+
+    @property
+    def frame_count(self) -> int:
+        return int(self.states.shape[0])
+
+    @property
+    def sample_count(self) -> int:
+        return int(self.chunk_indices.shape[0])
+
+
+def load_stack_dataset(
+    root: str | Path,
+    repo_id: str = "local/franka_stack_wrist",
+    *,
+    image_size: int = 64,
+    episode_limit: int | None = None,
+) -> StackDatasetArrays:
+    """Load the LeRobot 0.7 dataset once and build per-frame action chunks."""
+    ds = LeRobotDataset(repo_id=repo_id, root=str(root))
+    missing = [
+        key
+        for key in (OBS_STATE, OBS_ENV_STATE, IMAGE_KEY, PROGRESS_KEY, ACTION)
+        if key not in ds.meta.features
+    ]
+    if missing:
+        raise ValueError(f"Dataset is missing required features: {missing}")
+
+    frames: dict[int, dict[str, list[torch.Tensor]]] = defaultdict(
+        lambda: {
+            "state": [],
+            "env": [],
+            "image": [],
+            "progress": [],
+            "action": [],
+        }
+    )
+    ordered_episodes: list[int] = []
+    for i in range(len(ds)):
+        item = ds[i]
+        episode = int(item["episode_index"].item())
+        if episode_limit is not None and episode >= episode_limit:
+            break
+        if episode not in frames:
+            ordered_episodes.append(episode)
+        img = item[IMAGE_KEY].detach().cpu().float()
+        if tuple(img.shape[-2:]) != (image_size, image_size):
+            img = F.interpolate(
+                img.unsqueeze(0),
+                size=(image_size, image_size),
+                mode="bilinear",
+                align_corners=False,
+            ).squeeze(0)
+        img_u8 = (img.clamp(0.0, 1.0) * 255.0).round().to(torch.uint8)
+
+        frames[episode]["state"].append(item[OBS_STATE].detach().cpu().float())
+        frames[episode]["env"].append(item[OBS_ENV_STATE].detach().cpu().float())
+        frames[episode]["image"].append(img_u8)
+        frames[episode]["progress"].append(item[PROGRESS_KEY].detach().cpu().float().reshape(1))
+        frames[episode]["action"].append(item[ACTION].detach().cpu().float())
+
+    if not ordered_episodes:
+        raise ValueError(f"No frames found in dataset {root}")
+
+    ep_states, ep_envs, ep_images, ep_progress, ep_actions, lengths = [], [], [], [], [], []
+    for episode in ordered_episodes:
+        entry = frames[episode]
+        ep_states.append(torch.stack(entry["state"]))
+        ep_envs.append(torch.stack(entry["env"]))
+        ep_images.append(torch.stack(entry["image"]))
+        ep_progress.append(torch.stack(entry["progress"]))
+        ep_actions.append(torch.stack(entry["action"]))
+        lengths.append(len(entry["state"]))
+
+    states = torch.cat(ep_states)
+    env_states = torch.cat(ep_envs)
+    images = torch.cat(ep_images)
+    progress = torch.cat(ep_progress)
+    actions = torch.cat(ep_actions)
+
+    chunk_indices: list[list[int]] = []
+    chunk_mask: list[list[bool]] = []
+    offset = 0
+    for length in lengths:
+        for t in range(length):
+            idxs = [offset + min(t + k, length - 1) for k in range(CHUNK)]
+            mask = [k < (length - t) for k in range(CHUNK)]
+            chunk_indices.append(idxs)
+            chunk_mask.append(mask)
+        offset += length
+
+    return StackDatasetArrays(
+        states=states,
+        env_states=env_states,
+        images=images,
+        progress=progress,
+        actions=actions,
+        chunk_indices=torch.tensor(chunk_indices, dtype=torch.long),
+        chunk_mask=torch.tensor(chunk_mask, dtype=torch.bool),
+        episode_lengths=lengths,
+        fps=int(ds.meta.fps),
+        image_size=int(image_size),
+        episode_count=len(ordered_episodes),
+    )
+
+
+def _make_bc_batch(
+    data: StackDatasetArrays,
+    sample_ids: torch.Tensor,
+    device: str | torch.device,
+) -> dict[str, torch.Tensor]:
+    starts = data.chunk_indices[sample_ids, 0]
+    raw_obs = {
+        OBS_STATE: data.states[starts],
+        OBS_ENV_STATE: data.env_states[starts],
+        IMAGE_KEY: data.images[starts].float() / 255.0,
+    }
+    action_ids = data.chunk_indices[sample_ids]
+    actions = data.actions[action_ids]
+    action_is_pad = ~data.chunk_mask[sample_ids]
+    return raw_obs_to_policy_batch(
+        raw_obs,
+        device=device,
+        actions=actions,
+        action_is_pad=action_is_pad,
+    )
+
+
+def train_bc(
+    policy: ACTPolicy,
+    data: StackDatasetArrays,
+    *,
+    device: str | torch.device = "cpu",
+    epochs: int = 20,
+    batch_size: int = 32,
+    learning_rate: float = 3e-4,
+    grad_clip: float = 1.0,
+    max_batches_per_epoch: int | None = None,
+) -> dict[str, list[float]]:
+    """Behavior-clone the image-conditioned ACT from LeRobot dataset chunks."""
+    optimizer = torch.optim.AdamW(
+        policy.get_optim_params(),
+        lr=learning_rate,
+        weight_decay=policy.config.optimizer_weight_decay,
+    )
+    history: dict[str, list[float]] = {"l1": [], "kl": []}
+    n = data.sample_count
+
+    for epoch in range(epochs):
+        policy.train()
+        perm = torch.randperm(n)
+        batches = 0
+        l1_acc = kl_acc = 0.0
+        examples = 0
+        for i in range(0, n, batch_size):
+            if max_batches_per_epoch is not None and batches >= max_batches_per_epoch:
+                break
+            ids = perm[i : i + batch_size]
+            batch = _make_bc_batch(data, ids, device)
+            loss, loss_dict = policy(batch)
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            nn.utils.clip_grad_norm_(policy.parameters(), grad_clip)
+            optimizer.step()
+            l1_acc += float(loss_dict["l1_loss"]) * len(ids)
+            kl_acc += float(loss_dict.get("kld_loss", 0.0)) * len(ids)
+            examples += len(ids)
+            batches += 1
+        history["l1"].append(l1_acc / max(1, examples))
+        history["kl"].append(kl_acc / max(1, examples))
+        print(
+            f"BC epoch {epoch + 1}/{epochs}: "
+            f"l1={history['l1'][-1]:.6f} kl={history['kl'][-1]:.6f}"
+        )
+    return history
+
+
+def make_reference_mean(policy: ACTPolicy, device: str | torch.device = "cpu"):
+    """Return the frozen deterministic ACT mean in scaled action units."""
+    model = policy.model.to(device).eval()
+    for parameter in model.parameters():
+        parameter.requires_grad_(False)
+
+    def reference_mean(policy_batch: dict[str, torch.Tensor]) -> torch.Tensor:
+        with torch.no_grad():
+            actions, _ = model(policy_batch)
+        return actions
+
+    return reference_mean
+
+
+class LeRobotWristChunkActor(nn.Module):
+    """Gaussian chunk actor whose mean is a wrist-image LeRobot ACT model."""
+
+    def __init__(
+        self,
+        policy: ACTPolicy,
+        *,
+        device: str | torch.device = "cpu",
+        init_std: float = 0.01,
+        gripper_std: float = 0.05,
+        ref_mean_fn=None,
+        joint_max_deviation: float = 0.01,
+        gripper_max_deviation: float = 0.1,
+    ):
+        super().__init__()
+        self.model = copy.deepcopy(policy.model).to(device)
+        self.model.eval()
+        self.model.requires_grad_(True)
+        self.model.prefix_proj = nn.Linear(ACTION_DIM, self.model.config.dim_model)
+
+        std = torch.full((ACTION_DIM,), float(init_std), dtype=torch.float32)
+        std[7] = float(gripper_std)
+        self.log_std = nn.Parameter(std.log())
+
+        self.ref_mean_fn = ref_mean_fn
+        if isinstance(joint_max_deviation, torch.Tensor):
+            max_dev = joint_max_deviation.float().clone()
+            max_dev[7] = float(gripper_max_deviation)
+        else:
+            max_dev = torch.full((ACTION_DIM,), float(joint_max_deviation), dtype=torch.float32)
+            max_dev[7] = float(gripper_max_deviation)
+        self.register_buffer("max_deviation", max_dev)
+        self.eval()
+
+    def _encode_out(self, policy_batch: dict[str, torch.Tensor]):
+        model = self.model
+        state = policy_batch[OBS_STATE]
+        b = state.shape[0]
+        latent = torch.zeros(b, model.config.latent_dim, device=state.device)
+
+        tokens = [model.encoder_latent_input_proj(latent)]
+        pos_embed = list(model.encoder_1d_feature_pos_embed.weight.unsqueeze(1))
+        if model.config.robot_state_feature:
+            tokens.append(model.encoder_robot_state_input_proj(state))
+        if model.config.env_state_feature:
+            tokens.append(model.encoder_env_state_input_proj(policy_batch[OBS_ENV_STATE]))
+
+        for img in policy_batch[OBS_IMAGES]:
+            cam_features = model.backbone(img)["feature_map"]
+            cam_pos = model.encoder_cam_feat_pos_embed(cam_features).to(dtype=cam_features.dtype)
+            cam_features = model.encoder_img_feat_input_proj(cam_features)
+            cam_tokens = cam_features.permute(0, 2, 3, 1).reshape(b, -1, cam_features.shape[1])
+            cam_tokens = cam_tokens.permute(1, 0, 2)  # (H*W, B, D)
+            # ACT's 2-D sinusoidal embedding has a singleton batch dimension
+            # (1, C, H, W).  Flattening H*W therefore yields (H*W, 1, D),
+            # which broadcasts across the batch like LeRobot's original path.
+            cam_pos = cam_pos.permute(0, 2, 3, 1).reshape(cam_pos.shape[0], -1, cam_pos.shape[1])
+            cam_pos = cam_pos.permute(1, 0, 2)  # (H*W, 1, D)
+            tokens.extend(list(cam_tokens))
+            pos_embed.extend(list(cam_pos))
+
+        tokens = torch.stack(tokens, dim=0)
+        pos_embed = torch.stack(pos_embed, dim=0)
+        return model.encoder(tokens, pos_embed=pos_embed), pos_embed
+
+    def mean_raw(
+        self,
+        policy_batch: dict[str, torch.Tensor],
+        prefix: torch.Tensor | None = None,
+        prefix_len: int = 0,
+    ) -> torch.Tensor:
+        model = self.model
+        encoder_out, encoder_pos_embed = self._encode_out(policy_batch)
+        state = policy_batch[OBS_STATE]
+        b = state.shape[0]
+        decoder_in = torch.zeros(
+            model.config.chunk_size,
+            b,
+            model.config.dim_model,
+            dtype=encoder_pos_embed.dtype,
+            device=state.device,
+        )
+        if prefix is not None and prefix_len > 0:
+            d = min(prefix_len, model.config.chunk_size)
+            decoder_in[:d] = model.prefix_proj(prefix[:, :d]).transpose(0, 1)
+
+        decoder_out = model.decoder(
+            decoder_in,
+            encoder_out,
+            encoder_pos_embed=encoder_pos_embed,
+            decoder_pos_embed=model.decoder_pos_embed.weight.unsqueeze(1),
+        )
+        actions = model.action_head(decoder_out.transpose(0, 1))
+        return actions
+
+    def mean(
+        self,
+        policy_batch: dict[str, torch.Tensor],
+        prefix: torch.Tensor | None = None,
+        prefix_len: int = 0,
+    ) -> torch.Tensor:
+        actions = self.mean_raw(policy_batch, prefix=prefix, prefix_len=prefix_len)
+        if self.ref_mean_fn is not None:
+            reference = self.ref_mean_fn(policy_batch)
+            deviation = (actions - reference).clamp(-self.max_deviation, self.max_deviation)
+            actions = reference + deviation
+        return actions
+
+    def _std(self) -> torch.Tensor:
+        return self.log_std.exp().clamp(min=1e-4, max=1.0)
+
+    def sample(
+        self,
+        policy_batch: dict[str, torch.Tensor],
+        c: int,
+        prefix: torch.Tensor | None = None,
+        prefix_len: int = 0,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        mean = self.mean(policy_batch, prefix=prefix, prefix_len=prefix_len)[:, :c]
+        dist = Normal(mean, self._std())
+        sample = dist.rsample()
+        logp = dist.log_prob(sample).sum(dim=(-1, -2))
+        return sample, logp
+
+    def log_prob(
+        self,
+        policy_batch: dict[str, torch.Tensor],
+        actions: torch.Tensor,
+        prefix: torch.Tensor | None = None,
+        prefix_len: int = 0,
+    ) -> torch.Tensor:
+        mean = self.mean(policy_batch, prefix=prefix, prefix_len=prefix_len)[
+            :, : actions.shape[1]
+        ]
+        return Normal(mean, self._std()).log_prob(actions).sum(dim=(-1, -2))
+
+
+class WristProgressHead(nn.Module):
+    """Supervised 0-1 completion head using joints, camera, and optional env state."""
+
+    def __init__(self, use_env_state: bool = True, hidden: int = 64):
+        super().__init__()
+        self.use_env_state = use_env_state
+        self.register_buffer("state_scale", STATE_SCALE.view(1, -1))
+        self.register_buffer("image_mean", IMAGE_MEAN)
+        self.register_buffer("image_std", IMAGE_STD)
+        self.image_net = nn.Sequential(
+            nn.Conv2d(3, 16, kernel_size=5, stride=2, padding=2),
+            nn.GroupNorm(4, 16),
+            nn.ReLU(),
+            nn.Conv2d(16, 32, kernel_size=3, stride=2, padding=1),
+            nn.GroupNorm(8, 32),
+            nn.ReLU(),
+            nn.Conv2d(32, 32, kernel_size=3, stride=2, padding=1),
+            nn.GroupNorm(8, 32),
+            nn.ReLU(),
+            nn.AdaptiveAvgPool2d(2),
+            nn.Flatten(),
+        )
+        feature_dim = ROBOT_STATE_DIM + (ENV_STATE_DIM if use_env_state else 0) + 32 * 4
+        self.net = nn.Sequential(
+            nn.Linear(feature_dim, hidden),
+            nn.ReLU(),
+            nn.Linear(hidden, hidden),
+            nn.ReLU(),
+            nn.Linear(hidden, 1),
+            nn.Sigmoid(),
+        )
+
+    def forward(self, raw_obs: dict[str, torch.Tensor]) -> torch.Tensor:
+        state = raw_obs[OBS_STATE].float() * self.state_scale
+        image = raw_obs[IMAGE_KEY]
+        if image.dtype == torch.uint8:
+            image = image.float() / 255.0
+        else:
+            image = image.float()
+        image = (image - self.image_mean) / self.image_std
+        features = [state, self.image_net(image)]
+        if self.use_env_state:
+            features.append(raw_obs[OBS_ENV_STATE].float())
+        return self.net(torch.cat(features, dim=-1))
+
+
+def train_progress_head(
+    data: StackDatasetArrays,
+    *,
+    use_env_state: bool = True,
+    device: str | torch.device = "cpu",
+    epochs: int = 20,
+    batch_size: int = 128,
+    learning_rate: float = 1e-3,
+) -> tuple[WristProgressHead, list[float]]:
+    head = WristProgressHead(use_env_state=use_env_state).to(device)
+    optimizer = torch.optim.Adam(head.parameters(), lr=learning_rate)
+    n = data.frame_count
+    history: list[float] = []
+    for epoch in range(epochs):
+        head.train()
+        perm = torch.randperm(n)
+        mse_acc = bce_acc = 0.0
+        count = 0
+        for i in range(0, n, batch_size):
+            ids = perm[i : i + batch_size]
+            raw_obs = {
+                OBS_STATE: data.states[ids].to(device),
+                OBS_ENV_STATE: data.env_states[ids].to(device),
+                IMAGE_KEY: data.images[ids].to(device).float() / 255.0,
+            }
+            target = data.progress[ids].to(device)
+            pred = head(raw_obs)
+            mse = F.mse_loss(pred, target)
+            bce = F.binary_cross_entropy(pred.clamp(1e-5, 1 - 1e-5), target)
+            loss = mse + 0.1 * bce
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            optimizer.step()
+            mse_acc += float(mse.item()) * len(ids)
+            bce_acc += float(bce.item()) * len(ids)
+            count += len(ids)
+        history.append(mse_acc / max(1, count))
+        print(
+            f"progress epoch {epoch + 1}/{epochs}: "
+            f"mse={history[-1]:.6f} bce={bce_acc / max(1, count):.5f}"
+        )
+    head.eval()
+    return head, history
+
+
+@torch.no_grad()
+def evaluate_progress_head(
+    head: WristProgressHead,
+    data: StackDatasetArrays,
+    *,
+    device: str | torch.device = "cpu",
+    batch_size: int = 256,
+) -> float:
+    head.eval()
+    abs_err = 0.0
+    for i in range(0, data.frame_count, batch_size):
+        ids = torch.arange(i, min(i + batch_size, data.frame_count))
+        raw_obs = {
+            OBS_STATE: data.states[ids].to(device),
+            OBS_ENV_STATE: data.env_states[ids].to(device),
+            IMAGE_KEY: data.images[ids].to(device).float() / 255.0,
+        }
+        pred = head(raw_obs)
+        target = data.progress[ids].to(device)
+        abs_err += float((pred - target).abs().sum().item())
+    return abs_err / max(1, data.frame_count)

@@ -2,7 +2,7 @@
 
 The demo generator (``src/franka_stack_demos.py``) plans the pick-and-place
 trajectories headlessly.  This script passes a callback that renders every
-control step, so the viewer shows the same actions at 20 Hz.
+control step, so the viewer shows the same actions at 40 Hz.
 
 Native macOS viewer::
 
@@ -134,7 +134,12 @@ class LiveViewer:
                 print(f"Native viewer unavailable ({exc}); falling back to OpenCV.")
                 print(MJPYTHON_HINT)
         print("Using an OpenCV window (q or Esc to quit).")
-        return OpenCVStackViewer(env, self.fps)
+        try:
+            return OpenCVStackViewer(env, self.fps)
+        except Exception as exc:
+            raise SystemExit(
+                f"Could not open the OpenCV window ({exc}).\n\n{MJPYTHON_HINT}"
+            ) from exc
 
     def __call__(self, env, action) -> None:
         if env is not self.env:
@@ -157,7 +162,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--episodes", type=int, default=2, help="number of scripted demos to watch")
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--fps", type=float, default=20.0, help="playback rate; 20 matches the control rate")
+    parser.add_argument("--fps", type=float, default=40.0, help="playback rate; 40 matches the control rate")
     parser.add_argument(
         "--backend",
         choices=["auto", "mujoco", "opencv"],

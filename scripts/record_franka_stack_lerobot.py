@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""Record full three-block stacking demos in LeRobot 0.7 dataset format.
+
+Each episode executes the complete green -> red -> blue stacking sequence.
+Every frame records:
+
+* ``observation.state``: 7 Franka joint angles + finger opening;
+* ``observation.environment_state``: gripper, three blocks, stack target, grasp flag;
+* ``observation.images.wrist``: offscreen wrist-camera RGB frame;
+* ``observation.progress``: supervised task-completion label in ``[0, 1]``;
+* ``action``: 7 joint targets + open/close command.
+
+The wrist image is rendered before ``env.step`` so the image, joint state and
+outgoing action describe the exact same control instant.
+
+Run with LeRobot 0.7:
+
+    OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
+    uv run --offline --project /path/to/lerobot-v0.7 --with mujoco \
+        python scripts/record_franka_stack_lerobot.py \
+        --episodes 20 --output results/franka/stack_lerobot/dataset
+"""
+
+from __future__ import annotations
+
+import os
+
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+
+import argparse
+import json
+import shutil
+import sys
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+import torch
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from lerobot.configs.video import RGBEncoderConfig
+from lerobot.datasets.lerobot_dataset import LeRobotDataset
+
+from src.franka_stack_demos import generate_stack_demos
+from src.franka_stack_env import (
+    CUBE_NAMES,
+    StackConfig,
+    WristCameraRenderer,
+    load_stack_model,
+)
+
+
+TASK = "Stack the green, red, and blue 4 cm blocks: green bottom, red middle, blue top."
+IMAGE_KEY = "observation.images.wrist"
+STATE_KEY = "observation.state"
+ENV_STATE_KEY = "observation.environment_state"
+PROGRESS_KEY = "observation.progress"
+ACTION_KEY = "action"
+REPO_ID = "local/franka_stack_wrist"
+
+
+def build_features(image_size: int) -> dict:
+    return {
+        STATE_KEY: {
+            "dtype": "float32",
+            "shape": (8,),
+            "names": [f"joint_{i}" for i in range(1, 8)] + ["finger_open"],
+        },
+        ENV_STATE_KEY: {
+            "dtype": "float32",
+            "shape": (16,),
+            "names": (
+                ["gripper_x", "gripper_y", "gripper_z"]
+                + [f"{name}_{axis}" for name in CUBE_NAMES for axis in ("x", "y", "z")]
+                + ["stack_x", "stack_y", "stack_z", "grasped"]
+            ),
+        },
+        IMAGE_KEY: {
+            "dtype": "video",
+            "shape": (image_size, image_size, 3),
+            "names": ["height", "width", "channels"],
+        },
+        PROGRESS_KEY: {
+            "dtype": "float32",
+            "shape": (1,),
+            "names": ["progress"],
+        },
+        ACTION_KEY: {
+            "dtype": "float32",
+            "shape": (8,),
+            "names": [f"joint_target_{i}" for i in range(1, 8)] + ["gripper_target"],
+        },
+    }
+
+
+def control_fps(config: StackConfig, model) -> int:
+    raw = 1.0 / (float(model.opt.timestep) * int(config.substeps))
+    fps = int(round(raw))
+    if abs(raw - fps) > 1e-6:
+        raise ValueError(f"Stack control rate {raw:.6f} Hz is not an integer; adjust substeps")
+    return fps
+
+
+def prepare_output(path: Path, overwrite: bool) -> None:
+    path = path.resolve()
+    if path.exists():
+        if not overwrite:
+            raise FileExistsError(
+                f"Dataset root already exists: {path}\n"
+                "Choose a new --output or pass --overwrite for this generated dataset."
+            )
+        root = ROOT.resolve()
+        if path == root or root not in path.parents:
+            raise ValueError(f"Refusing to overwrite a path outside the project: {path}")
+        shutil.rmtree(path)
+
+
+def save_preview(path: Path, frames: list[np.ndarray]) -> None:
+    if not frames:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    strip = np.concatenate(frames, axis=1)
+    cv2.imwrite(str(path), cv2.cvtColor(strip, cv2.COLOR_RGB2BGR))
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--episodes", type=int, default=20)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=ROOT / "results/franka/stack_lerobot/dataset",
+    )
+    parser.add_argument("--image-size", type=int, default=128)
+    parser.add_argument(
+        "--randomize",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="shuffle block slots and add jitter for every full-task episode",
+    )
+    parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument(
+        "--keep-failed",
+        action="store_true",
+        help="also keep incomplete episodes (discarded by default for BC)",
+    )
+    parser.add_argument("--repo-id", default=REPO_ID)
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    if args.episodes < 1:
+        raise ValueError("--episodes must be >= 1")
+
+    output = args.output.resolve()
+    prepare_output(output, args.overwrite)
+    output.parent.mkdir(parents=True, exist_ok=True)
+
+    cfg = StackConfig(randomize=args.randomize)
+    model = load_stack_model()
+    fps = control_fps(cfg, model)
+
+    dataset = LeRobotDataset.create(
+        repo_id=args.repo_id,
+        fps=fps,
+        features=build_features(args.image_size),
+        root=output,
+        robot_type="franka",
+        use_videos=True,
+        # H.264 is faster and more widely decodable than the default AV1 for
+        # short offline datasets; the LeRobot metadata stays format-compatible.
+        rgb_encoder=RGBEncoderConfig(vcodec="h264", crf=18, preset="fast", g=10),
+    )
+
+    renderer: WristCameraRenderer | None = None
+    preview_frames: list[np.ndarray] = []
+    preview_progress: set[float] = set()
+    preview_targets = (0.0, 0.3, 0.6, 1.0)
+    stats = {"recorded": 0, "discarded": 0, "frames": 0}
+
+    def frame_callback(env, obs, action, progress, episode, step) -> None:
+        nonlocal renderer
+        if renderer is None:
+            renderer = WristCameraRenderer(env.model, size=args.image_size)
+        rgb = renderer.render(env.data)
+
+        if episode == 0:
+            key = round(float(progress), 1)
+            if key in preview_targets and key not in preview_progress:
+                preview_frames.append(rgb.copy())
+                preview_progress.add(key)
+
+        dataset.add_frame(
+            {
+                STATE_KEY: torch.from_numpy(np.asarray(obs[0:8], dtype=np.float32)),
+                ENV_STATE_KEY: torch.from_numpy(np.asarray(obs[8:24], dtype=np.float32)),
+                IMAGE_KEY: rgb,
+                PROGRESS_KEY: torch.tensor([progress], dtype=torch.float32),
+                ACTION_KEY: torch.from_numpy(np.asarray(action, dtype=np.float32)),
+                "task": TASK,
+            }
+        )
+        stats["frames"] += 1
+
+    def episode_end_callback(episode, env, success) -> None:
+        nonlocal renderer
+        if success or args.keep_failed:
+            dataset.save_episode()
+            stats["recorded"] += 1
+        else:
+            dataset.clear_episode_buffer(delete_images=True)
+            stats["discarded"] += 1
+        # MuJoCo's offscreen renderer retains internal scene state across
+        # resets; create a fresh renderer for every episode so identical seeds
+        # and episodes remain bit-reproducible.
+        if renderer is not None:
+            renderer.close()
+            renderer = None
+        print(
+            f"episode {episode}: success={success} "
+            f"saved={stats['recorded']} discarded={stats['discarded']} "
+            f"frames={stats['frames']}"
+        )
+
+    started = time.time()
+    try:
+        generate_stack_demos(
+            n_episodes=args.episodes,
+            seed=args.seed,
+            frame_callback=frame_callback,
+            episode_end_callback=episode_end_callback,
+            config=cfg,
+        )
+    finally:
+        dataset.finalize()
+        if renderer is not None:
+            renderer.close()
+
+    # Re-open through the official reader to prove the dataset round-trips.
+    loaded = LeRobotDataset(repo_id=args.repo_id, root=output)
+    sample = loaded[0]
+    image = sample[IMAGE_KEY]
+    if image.ndim != 3 or image.shape[0] != 3 or image.shape[1:] != (args.image_size, args.image_size):
+        raise RuntimeError(f"Unexpected decoded wrist image shape: {tuple(image.shape)}")
+
+    preview_path = output.parent / "wrist_preview.png"
+    ordered_preview = [
+        preview_frames[i]
+        for i, p in enumerate(preview_targets)
+        if p in preview_progress and i < len(preview_frames)
+    ]
+    save_preview(preview_path, ordered_preview)
+
+    summary = {
+        "repo_id": args.repo_id,
+        "root": str(output),
+        "fps": fps,
+        "control_dt_s": 1.0 / fps,
+        "image_size": args.image_size,
+        "camera": "wrist",
+        "randomize": args.randomize,
+        "seed": args.seed,
+        "episodes_requested": args.episodes,
+        "episodes_recorded": int(loaded.meta.total_episodes),
+        "episodes_discarded": stats["discarded"],
+        "frames": int(loaded.meta.total_frames),
+        "features": list(loaded.meta.features),
+        "video_backend": loaded._video_backend,
+        "preview": str(preview_path),
+        "elapsed_s": time.time() - started,
+    }
+    (output.parent / "record_summary.json").write_text(
+        json.dumps(summary, indent=2, ensure_ascii=False)
+    )
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

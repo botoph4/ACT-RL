@@ -1,9 +1,9 @@
-"""Three-cube Franka stacking environment.
+"""Three-block Franka stacking environment with wrist-camera support.
 
-This is an initial implementation for the red-green-blue stacking task.  It
-provides the observation/action interface, random cube initialization and a
-height-order based success signal.  The path-planning demonstration generator
-will be added in a follow-up module.
+The environment provides kinematic 7-DoF arm targets, a centre grasp/release
+command, randomized three-block layouts, contact-based whole-stack success,
+stage-completion progress, and runtime injection of the wrist camera used by
+the LeRobot dataset and ACT-RL pipeline.
 """
 
 from __future__ import annotations
@@ -22,16 +22,21 @@ CUBE_NAMES = ["green_box", "red_box", "blue_box"]
 STACK_ORDER = ["green_box", "red_box", "blue_box"]
 STACK_XY = (0.56, 0.08)
 
+# Wrist camera attached to the Panda hand.  The pose is chosen so the image
+# contains both finger pads and the block immediately below the gripper.
+WRIST_CAMERA_NAME = "wrist"
+WRIST_CAMERA_POS = (0.055, 0.0, 0.035)
+WRIST_CAMERA_QUAT = (0.191519, 0.680676, 0.680676, 0.191519)
+WRIST_CAMERA_FOVY = 75.0
+
 
 @dataclass
 class StackConfig:
     substeps: int = 5
     max_steps: int = 600
-    # Half-extents of each block (x, y, z).  The blocks are intentionally the
-    # same tall 0.05 x 0.05 x 0.12 geometry as the proven single-cube pick
-    # task: the Franka fingertip pads cannot hold a short 0.07 m cube through
-    # a lift (it pivots inside the gripper), while the taller block is held
-    # reliably.
+    # Half-extents of each 0.04 m block.  The grasp is a kinematic centre
+    # attachment between the fingertips, so block stability does not depend on
+    # finger-pad friction in this simulation.
     block_half: tuple[float, float, float] = (0.02, 0.02, 0.02)
     xy_tol: float = 0.015
     z_tol: float = 0.02
@@ -47,6 +52,17 @@ class StackConfig:
     stack_xy: tuple[float, float] = (0.42, 0.07)
     stack_xy_tol: float = 0.04
     stack_persist_steps: int = 20
+    # Task reward.  The defaults preserve the original scripted-task reward;
+    # RL scripts can lower the time cost and add velocity/acceleration terms.
+    reward_time: float = 0.01
+    # Full 8-D command jerk (gripper scaled to [0, 1]).
+    reward_jerk: float = 0.01
+    # Optional 7-arm-joint jerk term, excluding the binary gripper switch.
+    reward_joint_jerk: float = 0.0
+    reward_qvel: float = 0.0
+    reward_qacc: float = 0.0
+    reward_progress: float = 1.0
+    success_bonus: float = 10.0
 
 
 def obs_dim() -> int:
@@ -57,10 +73,61 @@ def action_dim() -> int:
     return 8
 
 
+def load_stack_model(xml_path: str | None = None) -> mujoco.MjModel:
+    """Load the stack scene and ensure the tracked wrist camera exists.
+
+    The vendored ``mujoco_menagerie`` checkout is intentionally ignored by
+    Git, so the camera is injected at runtime through ``MjSpec`` when the
+    local Panda XML does not already define it.  This makes the recorded
+    dataset reproducible from a clean checkout.
+    """
+    path = xml_path or XML
+    model = mujoco.MjModel.from_xml_path(path)
+    if mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, WRIST_CAMERA_NAME) >= 0:
+        return model
+
+    if not hasattr(mujoco, "MjSpec"):
+        raise RuntimeError(
+            f"MuJoCo scene has no '{WRIST_CAMERA_NAME}' camera and MjSpec is unavailable; "
+            "install MuJoCo >= 3.3 to inject the wrist camera."
+        )
+    spec = mujoco.MjSpec.from_file(path)
+    hand = spec.body("hand")
+    if hand is None:
+        raise RuntimeError("Panda 'hand' body was not found in the stack scene")
+    hand.add_camera(
+        name=WRIST_CAMERA_NAME,
+        pos=list(WRIST_CAMERA_POS),
+        quat=list(WRIST_CAMERA_QUAT),
+        fovy=WRIST_CAMERA_FOVY,
+    )
+    return spec.compile()
+
+
+class WristCameraRenderer:
+    """Reusable offscreen renderer for ``observation.images.wrist``."""
+
+    def __init__(self, model: mujoco.MjModel, size: int = 128):
+        self.size = int(size)
+        self.renderer = mujoco.Renderer(model, height=self.size, width=self.size)
+
+    def render(self, data: mujoco.MjData) -> np.ndarray:
+        self.renderer.update_scene(data, camera=WRIST_CAMERA_NAME)
+        return self.renderer.render().copy()
+
+    def close(self) -> None:
+        self.renderer.close()
+
+
 class FrankaStackEnv:
-    def __init__(self, config: StackConfig | None = None, seed: int = 0):
+    def __init__(
+        self,
+        config: StackConfig | None = None,
+        seed: int = 0,
+        model: mujoco.MjModel | None = None,
+    ):
         self.cfg = config or StackConfig()
-        self.model = mujoco.MjModel.from_xml_path(XML)
+        self.model = model if model is not None else load_stack_model()
         self.data = mujoco.MjData(self.model)
         self.rng = np.random.default_rng(seed)
         self._cube_bodies = [mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, n) for n in CUBE_NAMES]
@@ -126,6 +193,13 @@ class FrankaStackEnv:
         self._stack_steps = 0
         for _ in range(50):
             mujoco.mj_step(self.model, self.data)
+        self._last_progress = self.progress()
+        self._prev_qpos = self.data.qpos[0:7].copy()
+        self._prev_dq = np.zeros(7, dtype=np.float64)
+        self._prev_cmd_vel = np.zeros(8, dtype=np.float64)
+        self._prev_cmd_acc = np.zeros(8, dtype=np.float64)
+        self._prev_joint_vel = np.zeros(7, dtype=np.float64)
+        self._prev_joint_acc = np.zeros(7, dtype=np.float64)
         return self.observe()
 
     def cube_pos(self, name: str) -> np.ndarray:
@@ -237,13 +311,34 @@ class FrankaStackEnv:
 
     def step(self, action: np.ndarray) -> tuple[np.ndarray, float, bool, dict]:
         a = np.asarray(action, dtype=np.float32)
+        last = self.last_action if self.last_action is not None else a
+        command_scale = np.ones(8, dtype=np.float32)
+        command_scale[7] = 25.0
+        cmd_vel = (a - last) * command_scale
+        cmd_acc = cmd_vel - self._prev_cmd_vel.astype(np.float32)
+        cmd_jerk = cmd_acc - self._prev_cmd_acc.astype(np.float32)
+        cmd_vel_norm = float(np.linalg.norm(cmd_vel))
+        cmd_acc_norm = float(np.linalg.norm(cmd_acc))
+        cmd_jerk_norm = float(np.linalg.norm(cmd_jerk))
+        joint_vel = a[:7] - last[:7]
+        joint_acc = joint_vel - self._prev_joint_vel.astype(np.float32)
+        joint_jerk = joint_acc - self._prev_joint_acc.astype(np.float32)
+        joint_vel_norm = float(np.linalg.norm(joint_vel))
+        joint_acc_norm = float(np.linalg.norm(joint_acc))
+        joint_jerk_norm = float(np.linalg.norm(joint_jerk))
+        prev_qpos = self.data.qpos[0:7].copy()
+
         # Kinematic arm: the joints track the commanded position exactly (the
         # position controller only does kinematics, with no gravity sag).
         arm_q = np.clip(a[0:7], self.model.jnt_range[:7, 0], self.model.jnt_range[:7, 1])
+        # Opening >= 0.02 releases; closing below half-open engages the
+        # kinematic centre grasp.  Reflect that command in the recorded finger
+        # joint state and in the wrist image.
+        gripper_q = 0.04 if float(a[7]) >= 0.02 else 0.0
         self.data.qpos[0:7] = arm_q
-        self.data.qpos[7:9] = 0.04
+        self.data.qpos[7:9] = gripper_q
         self.data.qvel[:9] = 0.0
-        self.data.ctrl[:9] = np.concatenate([arm_q, [0.04]])
+        self.data.ctrl[:8] = np.concatenate([arm_q, [gripper_q]])
         mujoco.mj_forward(self.model, self.data)
 
         # Centred suction: closing the fingers (< 0.02) attaches the nearest
@@ -286,8 +381,11 @@ class FrankaStackEnv:
             self.data.qpos[qadr + 3 : qadr + 7] = quat
             self.data.qvel[vrad : vrad + 6] = 0.0
 
-        jerk = 0.0 if self.last_action is None else float(np.linalg.norm(a - self.last_action))
         self.last_action = a.copy()
+        self._prev_cmd_vel = cmd_vel.copy()
+        self._prev_cmd_acc = cmd_acc.copy()
+        self._prev_joint_vel = joint_vel.copy()
+        self._prev_joint_acc = joint_acc.copy()
         for _ in range(self.cfg.substeps):
             mujoco.mj_step(self.model, self.data)
         if self.stacked():
@@ -295,16 +393,44 @@ class FrankaStackEnv:
         else:
             self._stack_steps = 0
         self.t += 1
-        reward = -0.01 - 0.01 * jerk + 1.0 * (self.progress() - getattr(self, "_last_progress", 0.0))
-        self._last_progress = self.progress()
+        progress = self.progress()
+        dt = float(self.model.opt.timestep) * int(self.cfg.substeps)
+        dq = self.data.qpos[0:7] - prev_qpos
+        joint_vel_norm = float(np.linalg.norm(dq) / max(dt, 1e-9))
+        joint_acc_norm = float(np.linalg.norm(dq - self._prev_dq) / max(dt * dt, 1e-9))
+        self._prev_dq = dq
+
+        reward = (
+            -self.cfg.reward_time
+            - self.cfg.reward_jerk * cmd_jerk_norm
+            - self.cfg.reward_joint_jerk * joint_jerk_norm
+            - self.cfg.reward_qvel * joint_vel_norm
+            - self.cfg.reward_qacc * joint_acc_norm
+            + self.cfg.reward_progress * (progress - self._last_progress)
+        )
+        self._last_progress = progress
         done = self.success() or self.t >= self.cfg.max_steps
         if self.success():
-            reward += 10.0
+            reward += self.cfg.success_bonus
         return (
             self.observe(),
             reward,
             done,
-            {"progress": self.progress(), "jerk": jerk, "success": self.success(), "grasped": self._grasped_name},
+            {
+                "progress": progress,
+                "jerk": cmd_jerk_norm,
+                "action_first_diff": float(np.linalg.norm(a - last)),
+                "command_vel_norm": cmd_vel_norm,
+                "command_acc_norm": cmd_acc_norm,
+                "command_jerk_norm": cmd_jerk_norm,
+                "joint_command_vel_norm": joint_vel_norm,
+                "joint_command_acc_norm": joint_acc_norm,
+                "joint_command_jerk_norm": joint_jerk_norm,
+                "qvel_norm": joint_vel_norm,
+                "qacc_norm": joint_acc_norm,
+                "success": self.success(),
+                "grasped": self._grasped_name,
+            },
         )
 
 
@@ -315,7 +441,10 @@ class FrankaStackVectorEnv:
         self.cfg = config or StackConfig()
         self.n = n_envs
         self.seed = seed
-        self.envs = [FrankaStackEnv(self.cfg, seed=seed + i) for i in range(n_envs)]
+        # Share the compiled model across workers; each worker keeps its own
+        # MjData.  This also allows one offscreen renderer to serve every env.
+        self.model = load_stack_model()
+        self.envs = [FrankaStackEnv(self.cfg, seed=seed + i, model=self.model) for i in range(n_envs)]
         self.done = np.zeros(n_envs, dtype=bool)
         self.t = np.zeros(n_envs, dtype=np.int64)
         self.episodes = 0
@@ -340,6 +469,13 @@ class FrankaStackVectorEnv:
         obs = np.empty((self.n, obs_dim()), dtype=np.float32)
         reward = np.zeros(self.n, dtype=np.float32)
         jerk = np.zeros(self.n, dtype=np.float32)
+        cmd_vel = np.zeros(self.n, dtype=np.float32)
+        cmd_acc = np.zeros(self.n, dtype=np.float32)
+        joint_cmd_vel = np.zeros(self.n, dtype=np.float32)
+        joint_cmd_acc = np.zeros(self.n, dtype=np.float32)
+        joint_cmd_jerk = np.zeros(self.n, dtype=np.float32)
+        qvel = np.zeros(self.n, dtype=np.float32)
+        qacc = np.zeros(self.n, dtype=np.float32)
         progress = np.zeros(self.n, dtype=np.float32)
         for i, env in enumerate(self.envs):
             if self.done[i]:
@@ -350,10 +486,32 @@ class FrankaStackVectorEnv:
             obs[i] = next_obs
             reward[i] = rew
             jerk[i] = info["jerk"]
+            cmd_vel[i] = info["command_vel_norm"]
+            cmd_acc[i] = info["command_acc_norm"]
+            joint_cmd_vel[i] = info["joint_command_vel_norm"]
+            joint_cmd_acc[i] = info["joint_command_acc_norm"]
+            joint_cmd_jerk[i] = info["joint_command_jerk_norm"]
+            qvel[i] = info["qvel_norm"]
+            qacc[i] = info["qacc_norm"]
             progress[i] = info["progress"]
             self.t[i] += 1
             if done:
                 self.done[i] = True
                 self.episodes += 1
                 self.episode_successes += int(info["success"])
-        return obs, reward, self.done.copy(), {"jerk": jerk, "progress": progress}
+        return (
+            obs,
+            reward,
+            self.done.copy(),
+            {
+                "jerk": jerk,
+                "command_vel_norm": cmd_vel,
+                "command_acc_norm": cmd_acc,
+                "joint_command_vel_norm": joint_cmd_vel,
+                "joint_command_acc_norm": joint_cmd_acc,
+                "joint_command_jerk_norm": joint_cmd_jerk,
+                "qvel_norm": qvel,
+                "qacc_norm": qacc,
+                "progress": progress,
+            },
+        )

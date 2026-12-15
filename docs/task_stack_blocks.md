@@ -145,8 +145,9 @@
 
 ## 7. 运行与可视化
 
-脚本示教由 `src/franka_stack_demos.py` 生成，不需要训练 checkpoint。查看器把每一步动作
-按 20 Hz 回放到 MuJoCo：
+脚本示教由 `src/franka_stack_demos.py` 生成，不需要训练 checkpoint。每局执行完整
+绿→红→蓝流程，随机布局下 20/20 成功；抓取、抬升、横移和放置全程保持法兰竖直向下，
+并使用连续的 IK 分支与 40 Hz 控制周期。查看器按 40 Hz 回放到 MuJoCo：
 
 ```bash
 cd /Users/xingchenli/Documents/dev/ACT-RL
@@ -159,7 +160,7 @@ uv run --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
 
 - `--episodes`：回放多少个脚本示教 episode（默认 2）；
 - `--seed`：方块初始布局的 seed；
-- `--fps`：回放速度，默认 20（与 20 Hz 控制周期一致）；
+- `--fps`：回放速度，默认 40（与 40 Hz 控制周期一致）；
 - `--backend auto|mujoco|opencv`：macOS 原生窗口需要 `mjpython`；普通 `python`
   会自动回退到 OpenCV 窗口；
 - `--headless`：不弹窗，只生成并打印脚本示教成功率。
@@ -172,11 +173,35 @@ uv run --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
   python scripts/view_franka_stack_demos.py --headless --episodes 2
 ```
 
-当前 `StackConfig.randomize=False`，使用固定、无碰撞的初始布局，脚本示教可以稳定完成；
-`randomize=True` 会随机排列方块槽位，但当前抓取/放置路径还无法稳定覆盖所有布局
-（实测 0/2），因此演示默认使用固定布局。
+脚本示教支持随机槽位与抖动，`randomize=True` 实测 20/20 成功。若仍使用旧的固定布局
+进行历史实验复现，可显式传 `--no-randomize`。
 
-训练 BC / chunk-level PPO 基线：
+## 8. LeRobot 0.7 腕部相机数据与 ACT-RL
+
+正式训练链路使用 `scripts/record_franka_stack_lerobot.py` 录制完整示教：
+
+- `observation.state`：7 个关节角 + 夹指开度；
+- `observation.images.wrist`：夹爪末端腕部相机，视野包含夹指和方块；
+- `observation.environment_state`：夹爪、三块方块、堆叠目标和抓取标志；
+- `observation.progress`：0 / 0.3 / 0.6 / 1.0 的完成度标签；
+- `action`：7 个关节目标 + 夹爪命令；
+- 数据集：40 Hz、128×128 腕部视频、LeRobot 0.7 数据集格式。
+
+当前正式数据为 `results/franka/stack_lerobot/dataset`（20 局、4,627 帧）。训练入口为
+`scripts/run_franka_stack_lerobot_rl.py`，流程为：
+
+1. 在 LeRobot 0.7 数据上训练腕部图像 ACT；
+2. 训练 0–1 progress 头；
+3. 在 MuJoCo 中评估 ACT 基线；
+4. 冻结 BC 作为行为先验，做 chunk-level PPO 后训练；
+5. 在未见随机布局上比较 BC、带 clamp 的 ACT-RL 和单前向 ACT-RL。
+
+完整说明、复现命令与结果见
+[Franka 腕部相机 + LeRobot 0.7 + ACT-RL](stack_lerobot_act_rl.md)。
+
+### 旧版项目内 ACT 对照
+
+项目内 ACT 的 BC / chunk-level PPO 基线仍保留：
 
 ```bash
 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
@@ -185,4 +210,5 @@ uv run --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
   --demos 50 --bc-epochs 120 --iterations 40 --eval-episodes 16
 ```
 
-指标写入脚本的 `RESULTS` 路径，当前为 `scripts/results/franka/stack/metrics.json`。
+旧版项目内 ACT 的指标写入 `results/franka/stack/metrics.json`；新的 LeRobot ACT-RL 实验
+写入 `results/franka/stack_lerobot/rl/metrics.json`。

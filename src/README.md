@@ -1,6 +1,6 @@
 # 代码模块规划
 
-当前阶段不实现完整训练器，先定义接口。以下模块按依赖顺序实现。
+当前模块按研究任务逐步实现，脚本入口统一放在仓库的 `scripts/` 目录。
 
 ## 当前已实现
 
@@ -9,8 +9,12 @@
 - `rl.py`：chunk-level PPO，actor 与环境可插拔（默认仍为二维质点）；
 - `recap_grpo.py`：RECAP 价值/优势条件策略、混合回放与 GRPO 组相对更新；
 - `lerobot_act.py`：LeRobot 0.7 ACT 的配置、BC 训练、冻结行为先验与 PPO chunk actor。
+- `franka_stack_env.py` / `franka_stack_demos.py`：Franka 三色方块环境、运行时腕部相机注入、完整绿→红→蓝示教；
+- `lerobot_stack_act.py`：LeRobot 0.7 数据加载、图像条件 ACT、progress 头、受限 chunk actor；
+- `stack_rl.py`：三色方块腕部图像向量环境、长时域 GAE 与 chunk-level PPO；
+- `lerobot_stack_eval.py`：统一策略评估、指标计算与 checkpoint 加载。
 
-## 建议模块
+## 后续可拆分模块
 
 ```text
 src/
