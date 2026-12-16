@@ -1,8 +1,9 @@
 # Franka 三色方块：腕部相机、LeRobot 0.7 数据与 ACT-RL
 
 300 条 yaw 随机化数据及 PPO / RECAP / GRPO / RECAP+GRPO 的统一基准见
-[`stack_300_benchmark.md`](stack_300_benchmark.md)。本页其余“当前结果”保留旧 20 条无 yaw
-随机化数据的对比，用于说明基线管线；不要与 300 条实验结果混用。
+[`stack_300_benchmark.md`](stack_300_benchmark.md)；固定夹爪朝向问题的修复、严格对齐
+数据与最终 RECAP 结果见 [`stack_yaw_alignment_fix.md`](stack_yaw_alignment_fix.md)。
+本页其余“当前结果”保留旧 20 条无 yaw 随机化数据的对比，用于说明基线管线。
 
 本页对应当前三色方块堆叠实验：不做课程学习，每局都执行完整的
 `绿 → 红 → 蓝` 全流程；采集关节角与腕部相机画面，按 LeRobot 0.7 数据集格式保存，
@@ -253,7 +254,7 @@ uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with m
 UV_OFFLINE=1 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
 uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
   mjpython scripts/view_franka_stack_lerobot_rl.py \
-  --checkpoint results/franka/stack_lerobot_300/benchmark/recap/checkpoint.pt \
+  --checkpoint results/franka/stack_lerobot_300_yaw_aligned/benchmark_critical_sel32/recap/checkpoint.pt \
   --policy act_rl --episodes 3 --device cpu
 ```
 

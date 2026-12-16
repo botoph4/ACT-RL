@@ -115,6 +115,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--bc-epochs", type=int, default=30)
     parser.add_argument("--bc-batch", type=int, default=32)
     parser.add_argument("--bc-lr", type=float, default=3e-4)
+    parser.add_argument(
+        "--bc-critical-weight",
+        type=float,
+        default=4.0,
+        help="supervision weight for chunks containing grasp/release transitions",
+    )
     parser.add_argument("--max-batches", type=int, default=None)
     parser.add_argument("--progress-epochs", type=int, default=15)
     parser.add_argument(
@@ -234,6 +240,7 @@ def main() -> None:
             batch_size=args.bc_batch,
             learning_rate=args.bc_lr,
             max_batches_per_epoch=args.max_batches,
+            critical_weight=args.bc_critical_weight,
         )
         print(f"BC finished in {time.time() - started:.1f}s")
     else:

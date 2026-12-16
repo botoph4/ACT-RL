@@ -1,5 +1,9 @@
 # Franka 三色堆叠 300-episode yaw 随机化与 ACT-RL 基准
 
+> 历史数据说明：本页数据由修复前的固定夹爪 yaw 规划器生成，只用于保留问题定位和首轮
+> benchmark 记录，不能作为“严格 yaw 对齐抓取”的有效基准。修复后的数据、训练和结果见
+> [`stack_yaw_alignment_fix.md`](stack_yaw_alignment_fix.md)。
+
 本实验把 Franka 三色方块堆叠数据扩展到 300 个完整示教 episode，并在每个 episode
 重新随机化三个方块的绕世界 Z 轴姿态（yaw / rz）。随后以同一个BC checkpoint
 为行为先验，在同一训练配置下比较 PPO、RECAP、GRPO 与 RECAP+GRPO。

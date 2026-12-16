@@ -256,6 +256,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--eval-episodes", type=int, default=16)
     parser.add_argument("--eval-seed", type=int, default=1000)
     parser.add_argument(
+        "--selection-episodes",
+        type=int,
+        default=32,
+        help="validation episodes per intermediate RL evaluation",
+    )
+    parser.add_argument(
         "--selection-seed",
         type=int,
         default=2000,
@@ -315,7 +321,9 @@ def main() -> None:
         with_rewards=True,
         args=args,
     )
-    eval_count_for_selection = min(8, args.eval_episodes)
+    if args.selection_episodes < 1:
+        raise ValueError("--selection-episodes must be >= 1")
+    eval_count_for_selection = args.selection_episodes
     baseline_train_device = evaluate_policy(
         reference_mean,
         progress_head,

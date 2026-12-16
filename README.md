@@ -22,6 +22,7 @@
 - [新任务：Franka 三色方块堆叠](docs/task_stack_blocks.md)
 - [Franka 腕部相机 + LeRobot 0.7 数据 + ACT-RL](docs/stack_lerobot_act_rl.md)
 - [300-episode yaw 随机化与多方法基准](docs/stack_300_benchmark.md)
+- [yaw 对齐抓取修复与复训结果](docs/stack_yaw_alignment_fix.md)
 
 ## 运行
 
@@ -79,14 +80,14 @@ OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
 uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
   python scripts/record_franka_stack_lerobot.py \
   --episodes 300 --image-size 128 --randomize --randomize-yaw \
-  --output results/franka/stack_lerobot_300/dataset
+  --output results/franka/stack_lerobot_300_yaw_aligned/dataset
 
 # 2. 训练 BC
 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
 uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
   python scripts/run_franka_stack_lerobot_rl.py \
-  --dataset results/franka/stack_lerobot_300/dataset \
-  --output results/franka/stack_lerobot_300/bc \
+  --dataset results/franka/stack_lerobot_300_yaw_aligned/dataset \
+  --output results/franka/stack_lerobot_300_yaw_aligned/bc \
   --rl-iterations 0
 
 # 3. 统一比较 PPO / RECAP / GRPO / RECAP+GRPO
@@ -94,11 +95,11 @@ OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
 uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
   python scripts/benchmark_franka_stack_lerobot.py
 
-# 4. 用 MuJoCo 原生 viewer 查看 RECAP clamp 推理
+# 4. 用 MuJoCo 原生 viewer 查看修正版 RECAP clamp 推理
 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
 uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
   mjpython scripts/view_franka_stack_lerobot_rl.py \
-  --checkpoint results/franka/stack_lerobot_300/benchmark/recap/checkpoint.pt \
+  --checkpoint results/franka/stack_lerobot_300_yaw_aligned/benchmark_critical_sel32/recap/checkpoint.pt \
   --policy act_rl --episodes 3
 ```
 

@@ -321,14 +321,38 @@ def train_bc(
     learning_rate: float = 3e-4,
     grad_clip: float = 1.0,
     max_batches_per_epoch: int | None = None,
+    critical_weight: float = 4.0,
 ) -> dict[str, list[float]]:
-    """Behavior-clone the image-conditioned ACT from LeRobot dataset chunks."""
+    """Behavior-clone ACT, emphasizing grasp/release alignment chunks."""
     optimizer = torch.optim.AdamW(
         policy.get_optim_params(),
         lr=learning_rate,
         weight_decay=policy.config.optimizer_weight_decay,
     )
-    history: dict[str, list[float]] = {"l1": [], "kl": []}
+    sample_weights = torch.ones(data.sample_count, dtype=torch.float32)
+    if critical_weight > 1.0:
+        close = data.actions[:, 7] < 0.02
+        offset = 0
+        for length in data.episode_lengths:
+            episode_close = close[offset : offset + length]
+            transitions = torch.nonzero(
+                episode_close[1:] != episode_close[:-1],
+                as_tuple=False,
+            ).flatten() + 1
+            for transition in transitions.tolist():
+                # A sample predicts a transition when it starts up to CHUNK-1
+                # frames earlier and its chunk contains the transition frame.
+                for lookback in range(CHUNK):
+                    sample = transition - lookback
+                    if sample >= 0:
+                        sample_weights[offset + sample] = torch.maximum(
+                            sample_weights[offset + sample],
+                            torch.tensor(float(critical_weight)),
+                        )
+            offset += length
+        sample_weights = sample_weights / sample_weights.mean().clamp_min(1e-8)
+
+    history: dict[str, list[float]] = {"l1": [], "kl": [], "raw_l1": []}
     n = data.sample_count
 
     for epoch in range(epochs):
@@ -336,26 +360,57 @@ def train_bc(
         perm = torch.randperm(n)
         batches = 0
         l1_acc = kl_acc = 0.0
+        raw_l1_acc = 0.0
         examples = 0
         for i in range(0, n, batch_size):
             if max_batches_per_epoch is not None and batches >= max_batches_per_epoch:
                 break
             ids = perm[i : i + batch_size]
             batch = _make_bc_batch(data, ids, device)
-            loss, loss_dict = policy(batch)
+            if policy.config.image_features:
+                batch[OBS_IMAGES] = [
+                    batch[key] for key in policy.config.image_features
+                ]
+            actions_hat, (mu_hat, log_sigma_x2_hat) = policy.model(batch)
+            abs_err = F.l1_loss(batch[ACTION], actions_hat, reduction="none")
+            valid_mask = ~batch["action_is_pad"].unsqueeze(-1)
+            raw_l1 = (abs_err * valid_mask).sum() / (
+                valid_mask.sum() * abs_err.shape[-1]
+            ).clamp_min(1)
+            weights = sample_weights[ids].to(device)
+            weighted_mask = valid_mask * weights[:, None, None]
+            l1_loss = (abs_err * weighted_mask).sum() / (
+                weighted_mask.sum() * abs_err.shape[-1]
+            ).clamp_min(1)
+            kld_loss = torch.zeros((), device=device)
+            if policy.config.use_vae and log_sigma_x2_hat is not None:
+                kld_loss = (
+                    -0.5
+                    * (
+                        1
+                        + log_sigma_x2_hat
+                        - mu_hat.pow(2)
+                        - log_sigma_x2_hat.exp()
+                    )
+                ).sum(-1).mean()
+            loss = l1_loss + kld_loss * policy.config.kl_weight
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             nn.utils.clip_grad_norm_(policy.parameters(), grad_clip)
             optimizer.step()
-            l1_acc += float(loss_dict["l1_loss"]) * len(ids)
-            kl_acc += float(loss_dict.get("kld_loss", 0.0)) * len(ids)
+            l1_acc += float(l1_loss.detach()) * len(ids)
+            raw_l1_acc += float(raw_l1.detach()) * len(ids)
+            kl_acc += float(kld_loss.detach()) * len(ids)
             examples += len(ids)
             batches += 1
         history["l1"].append(l1_acc / max(1, examples))
+        history["raw_l1"].append(raw_l1_acc / max(1, examples))
         history["kl"].append(kl_acc / max(1, examples))
         print(
             f"BC epoch {epoch + 1}/{epochs}: "
-            f"l1={history['l1'][-1]:.6f} kl={history['kl'][-1]:.6f}"
+            f"l1={history['l1'][-1]:.6f} "
+            f"raw_l1={history['raw_l1'][-1]:.6f} "
+            f"kl={history['kl'][-1]:.6f}"
         )
     return history
 
