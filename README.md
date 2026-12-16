@@ -94,12 +94,12 @@ OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
 uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
   python scripts/benchmark_franka_stack_lerobot.py
 
-# 4. 查看世界视角 + 腕部相机推理
+# 4. 用 MuJoCo 原生 viewer 查看 RECAP clamp 推理
 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
 uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
-  python scripts/view_franka_stack_lerobot_rl.py \
+  mjpython scripts/view_franka_stack_lerobot_rl.py \
   --checkpoint results/franka/stack_lerobot_300/benchmark/recap/checkpoint.pt \
-  --policy act_rl_single_pass --episodes 3
+  --policy act_rl --episodes 3
 ```
 
 完整数据字段、训练奖励、评估结果和限制见

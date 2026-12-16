@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Visualize LeRobot wrist-camera stacking ACT / ACT-RL inference in MuJoCo.
 
-The OpenCV window shows the MuJoCo world view on the left and the wrist camera
-feed used by the policy on the right, with actual and predicted completion
-progress overlaid.
+The native passive viewer shows the MuJoCo scene and overlays the policy mode,
+episode, step, actual/predicted progress, grasp state, and final success.
+``--viewer-camera wrist`` switches the view to the wrist camera used by the
+policy.  On macOS launch with ``mjpython`` so MuJoCo's Cocoa window can start.
 
     OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
     uv run --offline --project /path/to/lerobot-v0.7 --with mujoco \
-        python scripts/view_franka_stack_lerobot_rl.py \
+        mjpython scripts/view_franka_stack_lerobot_rl.py \
         --checkpoint results/franka/stack_lerobot/rl_recap_grpo/checkpoint.pt \
-        --policy act_rl_single_pass --episodes 3
+        --policy act_rl --episodes 3
 """
 
 from __future__ import annotations
@@ -25,8 +26,8 @@ import sys
 import time
 from pathlib import Path
 
-import cv2
 import mujoco
+import mujoco.viewer
 import numpy as np
 import torch
 
@@ -67,36 +68,78 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--episodes", type=int, default=3)
     parser.add_argument("--seed", type=int, default=1000)
-    parser.add_argument("--device", default="auto", choices=["auto", "cpu", "mps", "cuda"])
+    parser.add_argument(
+        "--device",
+        default="cpu",
+        choices=["auto", "cpu", "mps", "cuda"],
+        help="use CPU by default; mjpython and MPS can contend for macOS Metal",
+    )
     parser.add_argument("--fps", type=float, default=40.0)
+    parser.add_argument(
+        "--viewer-camera",
+        choices=["world", "wrist"],
+        default="world",
+        help="camera shown in the native MuJoCo viewer",
+    )
     parser.add_argument("--headless", action="store_true")
     return parser.parse_args()
 
 
-def overlay_text(frame: np.ndarray, lines: list[str]) -> None:
-    y = 26
-    for line in lines:
-        cv2.putText(
-            frame,
-            line,
-            (10, y),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.58,
-            (255, 255, 255),
-            2,
-            cv2.LINE_AA,
+def configure_viewer(viewer, camera: str) -> None:
+    if camera == "wrist":
+        camera_id = mujoco.mj_name2id(
+            viewer.m,
+            mujoco.mjtObj.mjOBJ_CAMERA,
+            "wrist",
         )
-        cv2.putText(
-            frame,
-            line,
-            (10, y),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.58,
-            (20, 20, 20),
-            1,
-            cv2.LINE_AA,
-        )
-        y += 25
+        if camera_id < 0:
+            raise RuntimeError("The MuJoCo model has no 'wrist' camera")
+        viewer.cam.type = mujoco.mjtCamera.mjCAMERA_FIXED
+        viewer.cam.fixedcamid = camera_id
+    else:
+        viewer.cam.lookat[:] = [0.46, 0.07, 0.14]
+        viewer.cam.distance = 1.20
+        viewer.cam.azimuth = 135.0
+        viewer.cam.elevation = -20.0
+
+
+def sync_viewer(
+    viewer,
+    env: FrankaStackEnv,
+    *,
+    policy: str,
+    episode: int,
+    episodes: int,
+    steps: int,
+    predicted_progress: float,
+    success: bool = False,
+) -> None:
+    viewer.set_texts(
+        [
+            (
+                None,
+                None,
+                f"policy: {policy}",
+                f"episode: {episode}/{episodes}  step: {steps}",
+            ),
+            (
+                None,
+                mujoco.mjtGridPos.mjGRID_TOPLEFT,
+                (
+                    f"progress actual={env.progress():.2f} "
+                    f"predicted={predicted_progress:.2f}"
+                ),
+                f"grasped: {env._grasped_name or 'none'}",
+            ),
+            (
+                None,
+                mujoco.mjtGridPos.mjGRID_BOTTOMLEFT,
+                f"success: {success}",
+                "",
+            ),
+        ]
+    )
+    viewer.sync()
 
 
 @torch.inference_mode()
@@ -141,33 +184,28 @@ def main() -> None:
         randomize_yaw=bundle["include_yaw"],
         include_yaw=bundle["include_yaw"],
     )
-    window = "Franka stack ACT-RL (q/Esc quit)"
+    # Reuse one MjData so the passive viewer can read live simulator state
+    # directly without cross-thread copies.
+    env = FrankaStackEnv(cfg, seed=args.seed, model=model)
+    viewer = None
     if not args.headless:
         try:
-            cv2.namedWindow(window, cv2.WINDOW_NORMAL)
-        except cv2.error as exc:
+            viewer = mujoco.viewer.launch_passive(model, env.data)
+            configure_viewer(viewer, args.viewer_camera)
+        except Exception as exc:
             raise SystemExit(
-                "Could not open an OpenCV window. Run in a GUI session, or use "
-                "--headless with scripts/evaluate_franka_stack_lerobot_rl.py."
+                "Could not open the native MuJoCo viewer. On macOS run with "
+                "'uv run ... mjpython scripts/view_franka_stack_lerobot_rl.py', "
+                "or use --headless."
             ) from exc
 
     total_success = 0
     try:
         for episode in range(args.episodes):
-            env = FrankaStackEnv(cfg, seed=args.seed + episode, model=model)
             obs = env.reset(seed=args.seed + episode)
             done = False
             steps = 0
             wrist_renderer = WristCameraRenderer(model, size=bundle["image_size"])
-            world_renderer = None
-            world_camera = None
-            if not args.headless:
-                world_renderer = mujoco.Renderer(model, height=384, width=512)
-                world_camera = mujoco.MjvCamera()
-                world_camera.lookat[:] = [0.46, 0.07, 0.14]
-                world_camera.distance = 1.20
-                world_camera.azimuth = 135.0
-                world_camera.elevation = -20.0
 
             chunk = None
             chunk_index = EXEC
@@ -213,37 +251,22 @@ def main() -> None:
 
                     if not args.headless:
                         tick = time.perf_counter()
-                        world_renderer.update_scene(env.data, camera=world_camera)
-                        world_rgb = world_renderer.render()
-                        wrist_rgb = wrist_renderer.render(env.data)
-                        wrist_big = cv2.resize(
-                            wrist_rgb, (384, 384), interpolation=cv2.INTER_NEAREST
-                        )
-                        view = np.concatenate([world_rgb, wrist_big], axis=1)
-                        overlay_text(
-                            view,
-                            [
-                                f"policy: {args.policy}",
-                                f"episode: {episode + 1}/{args.episodes}  step: {steps}",
-                                (
-                                    f"progress actual={env.progress():.2f} "
-                                    f"predicted={predicted_progress:.2f}"
-                                ),
-                                f"grasped: {env._grasped_name or 'none'}",
-                            ],
-                        )
-                        cv2.imshow(window, cv2.cvtColor(view, cv2.COLOR_RGB2BGR))
-                        key = cv2.waitKey(1) & 0xFF
-                        visible = cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE)
-                        if key in (27, ord("q")) or visible < 1:
+                        if viewer is None or not viewer.is_running():
                             raise KeyboardInterrupt
+                        sync_viewer(
+                            viewer,
+                            env,
+                            policy=args.policy,
+                            episode=episode + 1,
+                            episodes=args.episodes,
+                            steps=steps,
+                            predicted_progress=predicted_progress,
+                        )
                         remaining = 1.0 / args.fps - (time.perf_counter() - tick)
                         if remaining > 0:
                             time.sleep(remaining)
             finally:
                 wrist_renderer.close()
-                if world_renderer is not None:
-                    world_renderer.close()
 
             ok = env.success()
             total_success += int(ok)
@@ -252,13 +275,23 @@ def main() -> None:
                 f"episode {episode + 1}: success={ok} progress={env.progress():.2f} "
                 f"steps={steps} elapsed={elapsed:.2f}s"
             )
-            if not args.headless:
-                cv2.waitKey(300)
+            if not args.headless and viewer is not None:
+                sync_viewer(
+                    viewer,
+                    env,
+                    policy=args.policy,
+                    episode=episode + 1,
+                    episodes=args.episodes,
+                    steps=steps,
+                    predicted_progress=predicted_progress,
+                    success=ok,
+                )
+                time.sleep(0.3)
     except KeyboardInterrupt:
         print("viewer closed")
     finally:
-        if not args.headless:
-            cv2.destroyAllWindows()
+        if viewer is not None:
+            viewer.close()
     print(f"success: {total_success}/{args.episodes}")
 
 

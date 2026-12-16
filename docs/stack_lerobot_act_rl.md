@@ -251,12 +251,13 @@ uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with m
 ```bash
 UV_OFFLINE=1 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
 uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
-  python scripts/view_franka_stack_lerobot_rl.py \
-  --checkpoint results/franka/stack_lerobot/rl_recap_grpo/checkpoint.pt \
-  --policy act_rl_single_pass --episodes 3
+  mjpython scripts/view_franka_stack_lerobot_rl.py \
+  --checkpoint results/franka/stack_lerobot_300/benchmark/recap/checkpoint.pt \
+  --policy act_rl --episodes 3 --device cpu
 ```
 
-窗口左侧是 MuJoCo 世界视角，右侧是策略实际使用的腕部相机，顶部叠加实际/预测 progress。
+脚本使用 MuJoCo 原生 passive viewer，叠加 policy、episode、步数、实际/预测 progress 和夹取状态。
+`--viewer-camera world` 显示全局视角，`--viewer-camera wrist` 显示策略使用的腕部相机。
 
 ### 测试
 
