@@ -1,10 +1,10 @@
 """Path-planned full-trajectory demonstrations for three-block stacking.
 
 Every episode performs the complete green -> red -> blue sequence without
-curriculum stages.  All grasp, carry, and place motions are straight Cartesian
-moves with the flange vertical and the ik branch kept continuous from the
-previous waypoint.  The kinematic centre grasp removes repeated hold frames,
-making the resulting state-to-action mapping suitable for ACT imitation.
+curriculum stages.  Grasp and placement orientations are aligned with each
+square block's yaw modulo 90 degrees.  The wrist rotates at a safe travel
+height, while approach, descent, lift, and placement keep the flange vertical
+and use the same IK branch.
 """
 
 from __future__ import annotations
@@ -27,6 +27,38 @@ _x_axis = _x_axis - _z_axis * float(_x_axis @ _z_axis)
 _x_axis = _x_axis / np.linalg.norm(_x_axis)
 _y_axis = np.cross(_z_axis, _x_axis)
 R_DOWN = np.stack([_x_axis, _y_axis, _z_axis], axis=1)
+
+
+def wrap_angle(angle: float) -> float:
+    return (float(angle) + np.pi) % (2.0 * np.pi) - np.pi
+
+
+def down_rotation(yaw: float = 0.0) -> np.ndarray:
+    """Flange-down pose rotated by ``yaw`` around world z."""
+    c, s = np.cos(yaw), np.sin(yaw)
+    rot_z = np.array(
+        [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]],
+        dtype=np.float64,
+    )
+    return rot_z @ R_DOWN
+
+
+def matrix_down_yaw(rotation: np.ndarray) -> float:
+    """Extract the z-rotation of a flange-down gripper rotation matrix."""
+    relative = np.asarray(rotation, dtype=np.float64) @ R_DOWN.T
+    return float(np.arctan2(relative[1, 0], relative[0, 0]))
+
+
+def aligned_square_yaw(target_yaw: float, current_yaw: float) -> float:
+    """Nearest square-symmetric yaw to ``target_yaw`` from ``current_yaw``."""
+    candidates = [
+        wrap_angle(float(target_yaw) + k * np.pi / 2.0)
+        for k in range(4)
+    ]
+    return min(
+        candidates,
+        key=lambda candidate: abs(wrap_angle(candidate - current_yaw)),
+    )
 
 
 class StackIK:
@@ -72,9 +104,9 @@ class StackIK:
             q = np.clip(q + dq, self.lo, self.hi)
         return q
 
-    def solve_down(self, target_p, q0):
-        """IK to ``target_p`` with the flange pointing straight down."""
-        return self.solve(target_p, q0, target_R=R_DOWN)
+    def solve_down(self, target_p, q0, yaw: float = 0.0):
+        """IK to ``target_p`` with a yaw-aligned flange-down pose."""
+        return self.solve(target_p, q0, target_R=down_rotation(yaw))
 
 
 def _interp(env, q_target, gripper, steps):
@@ -91,26 +123,55 @@ def _move_cartesian_pose(
     target_xyz,
     gripper,
     q_seed,
+    target_R=None,
     max_step=0.02,
     min_steps=4,
 ):
-    """Move in a straight Cartesian line while keeping the flange vertical.
+    """Move in a straight Cartesian line while preserving the target pose.
 
-    Every intermediate waypoint is solved with the full 6-DoF pose constraint
-    and seeded from the previous waypoint, so the arm follows one smooth IK
-    branch.  One simulator action is emitted per waypoint; unlike the older
-    ``_servo_gripper`` helper, it does not repeat an identical target several
-    times and therefore avoids hidden hold phases in the demonstration.
+    ``target_R`` is held constant along the line.  When omitted, the current
+    orientation at ``q_seed`` is preserved.
     """
     start = env.gripper_pos().copy()
     target = np.asarray(target_xyz, dtype=np.float64)
     distance = float(np.linalg.norm(target - start))
     steps = max(int(min_steps), int(np.ceil(distance / float(max_step))))
     q = np.clip(np.asarray(q_seed, dtype=np.float64).copy(), ik.lo, ik.hi)
+    if target_R is None:
+        target_R = ik.forward(q)[1]
     for i in range(steps):
         alpha = (i + 1) / steps
         p = (1.0 - alpha) * start + alpha * target
-        q = ik.solve_down(p, q)
+        q = ik.solve(p, q, target_R=target_R)
+        yield np.concatenate([q, [gripper]]).astype(np.float32)
+
+
+def _rotate_down_yaw(
+    ik,
+    target_yaw: float,
+    gripper,
+    q_seed,
+    min_steps: int = 6,
+    max_step_rad: float = np.deg2rad(12.0),
+):
+    """Rotate a downward gripper to ``target_yaw`` without translating it."""
+    q = np.clip(np.asarray(q_seed, dtype=np.float64).copy(), ik.lo, ik.hi)
+    target_p, current_R = ik.forward(q)
+    current_yaw = matrix_down_yaw(current_R)
+    delta = wrap_angle(float(target_yaw) - current_yaw)
+    if abs(delta) < 1e-5:
+        return
+    steps = max(
+        int(min_steps),
+        int(np.ceil(abs(delta) / float(max_step_rad))),
+    )
+    for i in range(steps):
+        alpha = (i + 1) / steps
+        q = ik.solve(
+            target_p,
+            q,
+            target_R=down_rotation(current_yaw + alpha * delta),
+        )
         yield np.concatenate([q, [gripper]]).astype(np.float32)
 
 
@@ -174,42 +235,58 @@ def generate_stack_demos(
         for name in CUBE_NAMES:
             cube = env.cube_pos(name)
             cx, cy = float(cube[0]), float(cube[1])
+            current_R = ik.forward(env.data.qpos[0:7])[1]
+            current_yaw = matrix_down_yaw(current_R)
+            grasp_yaw = aligned_square_yaw(env.block_yaw(name), current_yaw)
+            grasp_R = down_rotation(grasp_yaw)
 
-            # Straight Cartesian move above the block at travel height.
+            # Move above the block first; rotate the wrist only at safe height.
             for a in _move_cartesian_pose(
                 env,
                 ik,
                 np.array([cx, cy, travel_z]),
                 0.04,
                 env.data.qpos[0:7].copy(),
+                target_R=current_R,
             ):
                 record_and_step(a)
-            # Straight Cartesian-z descent to the grasp height, still
-            # flange-down and on the same IK branch.
+            for a in _rotate_down_yaw(
+                ik,
+                grasp_yaw,
+                0.04,
+                env.data.qpos[0:7].copy(),
+            ):
+                record_and_step(a)
+
+            # Straight Cartesian-z descent with the finger axis aligned to the
+            # randomly rotated square block.
             for a in _move_cartesian_pose(
                 env,
                 ik,
                 np.array([cx, cy, grasp_site_z]),
                 0.04,
                 env.data.qpos[0:7].copy(),
+                target_R=grasp_R,
             ):
                 record_and_step(a)
 
-            # One close command engages the kinematic centre grasp.  The env
-            # updates the grasped flag, so no repeated identical hold frames
-            # are needed (and would make the demo non-Markovian).
+            # One close command engages the aligned centre grasp.
             record_and_step(np.concatenate([env.data.qpos[0:7], [0.0]]).astype(np.float32))
             if not env.grasped(name):
-                print(f"  [ep {ep}] {name} grasp failed at {cube[:2]}")
+                print(
+                    f"  [ep {ep}] {name} grasp failed at {cube[:2]} "
+                    f"yaw_error={env.grasp_yaw_error(name):.4f}"
+                )
                 break
 
-            # Straight Cartesian-z lift at fixed flange-down orientation.
+            # Straight Cartesian-z lift while preserving the aligned pose.
             for a in _move_cartesian_pose(
                 env,
                 ik,
                 np.array([cx, cy, travel_z]),
                 0.0,
                 env.data.qpos[0:7].copy(),
+                target_R=grasp_R,
             ):
                 record_and_step(a)
 
@@ -219,9 +296,23 @@ def generate_stack_demos(
             if below is None:
                 support_xy = np.array([stack_x, stack_y], dtype=np.float64)
                 support_top = 0.0
+                placement_target_yaw = 0.0
             else:
                 support_xy = env.cube_pos(below)[:2].astype(np.float64)
                 support_top = float(env.cube_pos(below)[2]) + env.cfg.block_half[2]
+                placement_target_yaw = env.block_yaw(below)
+
+            current_yaw = matrix_down_yaw(ik.forward(env.data.qpos[0:7])[1])
+            place_yaw = aligned_square_yaw(placement_target_yaw, current_yaw)
+            place_R = down_rotation(place_yaw)
+            # Align the carried block to the support while at travel height.
+            for a in _rotate_down_yaw(
+                ik,
+                place_yaw,
+                0.0,
+                env.data.qpos[0:7].copy(),
+            ):
+                record_and_step(a)
 
             # Straight Cartesian lateral move above the support.
             for a in _move_cartesian_pose(
@@ -230,6 +321,7 @@ def generate_stack_demos(
                 np.array([support_xy[0], support_xy[1], travel_z]),
                 0.0,
                 env.data.qpos[0:7].copy(),
+                target_R=place_R,
             ):
                 record_and_step(a)
             if not env.grasped(name):
@@ -244,6 +336,7 @@ def generate_stack_demos(
                 np.array([support_xy[0], support_xy[1], site_z]),
                 0.0,
                 env.data.qpos[0:7].copy(),
+                target_R=place_R,
             ):
                 record_and_step(a)
             q_cur = env.data.qpos[0:7].copy()
@@ -259,6 +352,7 @@ def generate_stack_demos(
                 np.array([support_xy[0], support_xy[1], travel_z]),
                 0.04,
                 env.data.qpos[0:7].copy(),
+                target_R=place_R,
             ):
                 record_and_step(a)
 

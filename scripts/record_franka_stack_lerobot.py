@@ -155,6 +155,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--yaw-min", type=float, default=-math.pi)
     parser.add_argument("--yaw-max", type=float, default=math.pi)
+    parser.add_argument(
+        "--grasp-alignment-tol-deg",
+        type=float,
+        default=10.0,
+        help="maximum allowed finger/block-side yaw error at grasp",
+    )
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument(
         "--keep-failed",
@@ -179,6 +185,8 @@ def main() -> None:
         randomize_yaw=args.randomize_yaw,
         include_yaw=True,
         yaw_range=(args.yaw_min, args.yaw_max),
+        require_grasp_alignment=True,
+        grasp_alignment_tol=math.radians(args.grasp_alignment_tol_deg),
     )
     model = load_stack_model()
     fps = control_fps(cfg, model)
@@ -199,7 +207,14 @@ def main() -> None:
     preview_frames: list[np.ndarray] = []
     preview_progress: set[float] = set()
     preview_targets = (0.0, 0.3, 0.6, 1.0)
-    stats = {"recorded": 0, "discarded": 0, "frames": 0}
+    stats = {
+        "recorded": 0,
+        "discarded": 0,
+        "frames": 0,
+        "grasp_attempts": 0,
+        "aligned_grasps": 0,
+        "grasp_yaw_errors": [],
+    }
 
     def frame_callback(env, obs, action, progress, episode, step) -> None:
         nonlocal renderer
@@ -234,6 +249,15 @@ def main() -> None:
         )
         stats["frames"] += 1
 
+    def step_callback(env, action) -> None:
+        info = env.last_info
+        if info.get("grasp_event"):
+            stats["grasp_attempts"] += 1
+            stats["aligned_grasps"] += int(bool(info.get("grasp_aligned")))
+            stats["grasp_yaw_errors"].append(
+                float(info.get("grasp_yaw_error_rad", 0.0))
+            )
+
     def episode_end_callback(episode, env, success) -> None:
         nonlocal renderer
         if success or args.keep_failed:
@@ -260,6 +284,7 @@ def main() -> None:
             n_episodes=args.episodes,
             seed=args.seed,
             frame_callback=frame_callback,
+            step_callback=step_callback,
             episode_end_callback=episode_end_callback,
             config=cfg,
         )
@@ -282,6 +307,8 @@ def main() -> None:
         if p in preview_progress and i < len(preview_frames)
     ]
     save_preview(preview_path, ordered_preview)
+    grasp_errors = stats["grasp_yaw_errors"]
+    grasp_attempts = int(stats["grasp_attempts"])
 
     summary = {
         "repo_id": args.repo_id,
@@ -294,6 +321,20 @@ def main() -> None:
         "randomize_yaw": args.randomize_yaw,
         "yaw_range_rad": [args.yaw_min, args.yaw_max],
         "env_state_dim": ENV_STATE_DIM,
+        "grasp_alignment_tol_rad": math.radians(args.grasp_alignment_tol_deg),
+        "grasp_attempts": grasp_attempts,
+        "aligned_grasps": int(stats["aligned_grasps"]),
+        "aligned_grasp_rate": (
+            float(stats["aligned_grasps"]) / grasp_attempts
+            if grasp_attempts
+            else 0.0
+        ),
+        "mean_grasp_yaw_error_rad": (
+            float(np.mean(grasp_errors)) if grasp_errors else 0.0
+        ),
+        "max_grasp_yaw_error_rad": (
+            float(np.max(grasp_errors)) if grasp_errors else 0.0
+        ),
         "seed": args.seed,
         "episodes_requested": args.episodes,
         "episodes_recorded": int(loaded.meta.total_episodes),

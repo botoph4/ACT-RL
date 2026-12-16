@@ -86,6 +86,7 @@ def make_stack_config(
         "randomize": True,
         "randomize_yaw": randomize_yaw and include_yaw,
         "include_yaw": include_yaw,
+        "require_grasp_alignment": include_yaw,
     }
     if with_rewards and args is not None:
         kwargs.update(
@@ -597,6 +598,10 @@ def main() -> None:
             "wall_steps_per_second": baseline_eval["act"][
                 "wall_steps_per_second"
             ],
+            "aligned_grasp_rate": baseline_eval["act"]["aligned_grasp_rate"],
+            "mean_grasp_yaw_error_rad": baseline_eval["act"][
+                "mean_grasp_yaw_error_rad"
+            ],
         }
     ]
     summary_single_pass = [
@@ -611,6 +616,10 @@ def main() -> None:
             "progress_mae": baseline_eval["act"]["progress_mae"],
             "wall_steps_per_second": baseline_eval["act"][
                 "wall_steps_per_second"
+            ],
+            "aligned_grasp_rate": baseline_eval["act"]["aligned_grasp_rate"],
+            "mean_grasp_yaw_error_rad": baseline_eval["act"][
+                "mean_grasp_yaw_error_rad"
             ],
         }
     ]
@@ -627,6 +636,10 @@ def main() -> None:
                 "wall_steps_per_second": primary["wall_steps_per_second"],
                 "selected_iteration": method_records[method]["selected_iteration"],
                 "training_wall_s": method_records[method]["training_wall_s"],
+                "aligned_grasp_rate": primary["aligned_grasp_rate"],
+                "mean_grasp_yaw_error_rad": primary[
+                    "mean_grasp_yaw_error_rad"
+                ],
             }
         )
         single = evaluations[method]["single_pass"]
@@ -639,6 +652,10 @@ def main() -> None:
                 "mean_joint_acc": single["mean_joint_acc"],
                 "progress_mae": single["progress_mae"],
                 "wall_steps_per_second": single["wall_steps_per_second"],
+                "aligned_grasp_rate": single["aligned_grasp_rate"],
+                "mean_grasp_yaw_error_rad": single[
+                    "mean_grasp_yaw_error_rad"
+                ],
             }
         )
 

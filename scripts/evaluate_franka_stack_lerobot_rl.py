@@ -92,6 +92,7 @@ def main() -> None:
         randomize=args.randomize,
         randomize_yaw=args.randomize_yaw and bundle["include_yaw"],
         include_yaw=bundle["include_yaw"],
+        require_grasp_alignment=bundle["include_yaw"],
     )
     for policy_name in policies:
         if policy_name == "act":

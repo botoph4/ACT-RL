@@ -57,6 +57,15 @@ class StackConfig:
     yaw_range: tuple[float, float] = (-math.pi, math.pi)
     # When False, observation.environment_state keeps the legacy 16-D schema.
     include_yaw: bool = True
+    # A square has four equivalent grasp orientations separated by pi/2.
+    # Enforce that the finger-separation axis is aligned with a cube side
+    # before the kinematic centre grasp is allowed to attach.
+    require_grasp_alignment: bool = True
+    grasp_alignment_tol: float = math.radians(10.0)
+    # Upper blocks must also be rotated into a square-symmetric alignment
+    # with the supporting block, rather than merely contacting it off-axis.
+    require_stack_alignment: bool = True
+    stack_alignment_tol: float = math.radians(10.0)
     stack_xy: tuple[float, float] = (0.42, 0.07)
     stack_xy_tol: float = 0.04
     stack_persist_steps: int = 20
@@ -166,6 +175,7 @@ class FrankaStackEnv:
         self.home_qpos = self.model.key_qpos[home_id].copy()
         self.home_ctrl = self.model.key_ctrl[home_id].copy()
         self.last_action = None
+        self.last_info: dict[str, object] = {}
         self.reset()
 
     def reset(self, seed: int | None = None) -> np.ndarray:
@@ -205,6 +215,7 @@ class FrankaStackEnv:
         self._grasp_rel_mat = None
         self.t = 0
         self.last_action = self.home_ctrl.astype(np.float32).copy()
+        self.last_info = {}
         self._stack_steps = 0
         for _ in range(50):
             mujoco.mj_step(self.model, self.data)
@@ -283,6 +294,24 @@ class FrankaStackEnv:
         rot = self.data.xmat[self._cube_body_id[name]].reshape(3, 3)
         return float(np.arctan2(rot[1, 0], rot[0, 0]))
 
+    def gripper_axis_yaw(self) -> float:
+        """World yaw of the line connecting the two finger-pad centres."""
+        left = self.data.geom_xpos[self._left_pad]
+        right = self.data.geom_xpos[self._right_pad]
+        axis = right[:2] - left[:2]
+        return float(math.atan2(axis[1], axis[0]))
+
+    @staticmethod
+    def _wrap_period(angle: float, period: float) -> float:
+        return (angle + 0.5 * period) % period - 0.5 * period
+
+    def grasp_yaw_error(self, name: str) -> float:
+        """Signed finger-axis/block-side mismatch modulo square symmetry."""
+        return self._wrap_period(
+            self.gripper_axis_yaw() - self.block_yaw(name),
+            math.pi / 2.0,
+        )
+
     def observe(self) -> np.ndarray:
         grasped_flag = 0.0 if self._grasped_name is None else 1.0
         values = [
@@ -353,6 +382,13 @@ class FrankaStackEnv:
             return False
         if np.linalg.norm(top[:2] - base[:2]) > self.cfg.xy_tol:
             return False
+        if self.cfg.require_stack_alignment:
+            relative_yaw = self._wrap_period(
+                self.block_yaw(name) - self.block_yaw(below),
+                math.pi / 2.0,
+            )
+            if abs(relative_yaw) > self.cfg.stack_alignment_tol:
+                return False
         return self.cube_upright(name)
 
     def stacked(self) -> bool:
@@ -419,9 +455,13 @@ class FrankaStackEnv:
         self.data.ctrl[:8] = np.concatenate([arm_q, [gripper_q]])
         mujoco.mj_forward(self.model, self.data)
 
-        # Centred suction: closing the fingers (< 0.02) attaches the nearest
+        # Centred grasp: closing the fingers (< 0.02) attaches the nearest
         # block and pins it, upright, at the centre of the gripper between the
-        # fingertips; opening releases it.
+        # fingertips.  New yaw-aware tasks require the finger axis to align
+        # with one of the square block's sides before attachment.
+        grasp_event = False
+        grasp_yaw_error = 0.0
+        grasp_aligned = False
         if float(a[7]) < 0.02:
             if self._grasped_name is None:
                 best, best_d = None, 0.08
@@ -430,29 +470,36 @@ class FrankaStackEnv:
                     if d < best_d:
                         best, best_d = n, d
                 if best is not None:
-                    self._grasped_name = best
-                    sp = self.gripper_pos()
-                    sm = self.data.site_xmat[self._gripper_site_id].reshape(3, 3)
-                    cup_len = self.cfg.block_half[2] + 0.02
-                    # Hang the block straight down in the world (upright) while
-                    # preserving its randomized yaw around z.
-                    bp = sp - np.array([0.0, 0.0, cup_len])
-                    yaw = self.block_yaw(best)
-                    block_rot = np.array(
-                        [
-                            [math.cos(yaw), -math.sin(yaw), 0.0],
-                            [math.sin(yaw), math.cos(yaw), 0.0],
-                            [0.0, 0.0, 1.0],
-                        ],
-                        dtype=np.float64,
+                    grasp_event = bool(float(last[7]) >= 0.02)
+                    grasp_yaw_error = abs(self.grasp_yaw_error(best))
+                    grasp_aligned = (
+                        not self.cfg.require_grasp_alignment
+                        or grasp_yaw_error <= self.cfg.grasp_alignment_tol
                     )
-                    quat = np.empty(4)
-                    mujoco.mju_mat2Quat(quat, block_rot.ravel())
-                    qadr = self._cube_qposadr[best]
-                    self.data.qpos[qadr : qadr + 3] = bp
-                    self.data.qpos[qadr + 3 : qadr + 7] = quat
-                    self._grasp_rel_pos = sm.T @ (bp - sp)
-                    self._grasp_rel_mat = sm.T @ block_rot
+                    if grasp_aligned:
+                        self._grasped_name = best
+                        sp = self.gripper_pos()
+                        sm = self.data.site_xmat[self._gripper_site_id].reshape(3, 3)
+                        cup_len = self.cfg.block_half[2] + 0.02
+                        # Hang the block straight down in the world (upright) while
+                        # preserving its randomized yaw around z.
+                        bp = sp - np.array([0.0, 0.0, cup_len])
+                        yaw = self.block_yaw(best)
+                        block_rot = np.array(
+                            [
+                                [math.cos(yaw), -math.sin(yaw), 0.0],
+                                [math.sin(yaw), math.cos(yaw), 0.0],
+                                [0.0, 0.0, 1.0],
+                            ],
+                            dtype=np.float64,
+                        )
+                        quat = np.empty(4)
+                        mujoco.mju_mat2Quat(quat, block_rot.ravel())
+                        qadr = self._cube_qposadr[best]
+                        self.data.qpos[qadr : qadr + 3] = bp
+                        self.data.qpos[qadr + 3 : qadr + 7] = quat
+                        self._grasp_rel_pos = sm.T @ (bp - sp)
+                        self._grasp_rel_mat = sm.T @ block_rot
         else:
             self._grasped_name = None
 
@@ -501,26 +548,26 @@ class FrankaStackEnv:
         done = self.success() or self.t >= self.cfg.max_steps
         if self.success():
             reward += self.cfg.success_bonus
-        return (
-            self.observe(),
-            reward,
-            done,
-            {
-                "progress": progress,
-                "jerk": cmd_jerk_norm,
-                "action_first_diff": float(np.linalg.norm(a - last)),
-                "command_vel_norm": cmd_vel_norm,
-                "command_acc_norm": cmd_acc_norm,
-                "command_jerk_norm": cmd_jerk_norm,
-                "joint_command_vel_norm": joint_vel_norm,
-                "joint_command_acc_norm": joint_acc_norm,
-                "joint_command_jerk_norm": joint_jerk_norm,
-                "qvel_norm": joint_vel_norm,
-                "qacc_norm": joint_acc_norm,
-                "success": self.success(),
-                "grasped": self._grasped_name,
-            },
-        )
+        info = {
+            "progress": progress,
+            "jerk": cmd_jerk_norm,
+            "action_first_diff": float(np.linalg.norm(a - last)),
+            "command_vel_norm": cmd_vel_norm,
+            "command_acc_norm": cmd_acc_norm,
+            "command_jerk_norm": cmd_jerk_norm,
+            "joint_command_vel_norm": joint_vel_norm,
+            "joint_command_acc_norm": joint_acc_norm,
+            "joint_command_jerk_norm": joint_jerk_norm,
+            "qvel_norm": joint_vel_norm,
+            "qacc_norm": joint_acc_norm,
+            "success": self.success(),
+            "grasped": self._grasped_name,
+            "grasp_event": grasp_event,
+            "grasp_yaw_error_rad": grasp_yaw_error,
+            "grasp_aligned": grasp_aligned,
+        }
+        self.last_info = info
+        return self.observe(), reward, done, info
 
 
 class FrankaStackVectorEnv:

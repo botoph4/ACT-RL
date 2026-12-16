@@ -77,6 +77,7 @@ def rl_config_from_args(
         randomize=args.randomize,
         randomize_yaw=args.randomize_yaw and env_state_dim > 16,
         include_yaw=env_state_dim > 16,
+        require_grasp_alignment=env_state_dim > 16,
         reward_time=args.reward_time,
         reward_jerk=args.reward_jerk,
         reward_joint_jerk=args.reward_joint_jerk,

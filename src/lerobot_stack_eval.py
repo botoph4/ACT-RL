@@ -62,6 +62,9 @@ def evaluate_policy(
     max_qvels: list[float] = []
     progress_errors: list[float] = []
     final_progress: list[float] = []
+    grasp_errors: list[float] = []
+    grasp_attempts = 0
+    aligned_grasps = 0
     wall_time_total = 0.0
     steps_total = 0
 
@@ -115,6 +118,12 @@ def evaluate_policy(
                     qvel_sum += float(info["qvel_norm"])
                     qacc_sum += float(info["qacc_norm"])
                     max_qvel = max(max_qvel, float(info["qvel_norm"]))
+                    if info.get("grasp_event"):
+                        grasp_attempts += 1
+                        aligned_grasps += int(bool(info.get("grasp_aligned")))
+                        grasp_errors.append(
+                            float(info.get("grasp_yaw_error_rad", 0.0))
+                        )
 
             elapsed = time.perf_counter() - started
             wall_time_total += elapsed
@@ -153,6 +162,18 @@ def evaluate_policy(
         "max_joint_vel": float(np.mean(max_qvels)),
         "progress_mae": float(np.mean(progress_errors)),
         "final_progress": float(np.mean(final_progress)),
+        "grasp_attempts": float(grasp_attempts),
+        "aligned_grasp_rate": (
+            float(aligned_grasps) / grasp_attempts
+            if grasp_attempts
+            else 0.0
+        ),
+        "mean_grasp_yaw_error_rad": (
+            float(np.mean(grasp_errors)) if grasp_errors else 0.0
+        ),
+        "max_grasp_yaw_error_rad": (
+            float(np.max(grasp_errors)) if grasp_errors else 0.0
+        ),
         "wall_steps_per_second": steps_total / max(1e-6, wall_time_total),
         "wall_time_s": wall_time_total,
     }

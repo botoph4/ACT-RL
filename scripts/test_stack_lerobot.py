@@ -25,8 +25,9 @@ from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.policies.act.modeling_act import ACTPolicy
 from lerobot.utils.constants import OBS_ENV_STATE, OBS_STATE
 
-from src.franka_stack_demos import generate_stack_demos
+from src.franka_stack_demos import HOME_Q, StackIK, generate_stack_demos
 from src.franka_stack_env import (
+    CUBE_NAMES,
     XML,
     FrankaStackEnv,
     StackConfig,
@@ -51,6 +52,15 @@ def test_wrist_camera_is_deterministic() -> tuple[np.ndarray, np.ndarray, np.nda
     model = load_stack_model()
     assert WRIST_CAMERA_NAME is not None
     obs, actions, progress = [], [], []
+    grasp_errors: list[float] = []
+    previous_gripper = 0.04
+
+    def record_step(env, action) -> None:
+        nonlocal previous_gripper
+        if float(action[7]) < 0.02 and previous_gripper >= 0.02:
+            name = CUBE_NAMES[len(grasp_errors)]
+            grasp_errors.append(abs(env.grasp_yaw_error(name)))
+        previous_gripper = float(action[7])
 
     def capture(env, observation, action, value, episode, step):
         obs.append(observation.copy())
@@ -62,8 +72,11 @@ def test_wrist_camera_is_deterministic() -> tuple[np.ndarray, np.ndarray, np.nda
         seed=0,
         config=StackConfig(randomize=True, randomize_yaw=True, include_yaw=True),
         frame_callback=capture,
+        step_callback=record_step,
     )
     assert len(obs) > 180
+    assert len(grasp_errors) == 3
+    assert max(grasp_errors) < np.deg2rad(10.0)
     assert np.stack(obs).shape[1] == 27
     assert np.stack(actions).shape[1:] == (8,)
     assert {0.0, 0.3, 0.6, 1.0}.issubset(set(round(p, 1) for p in progress))
@@ -97,6 +110,58 @@ def test_wrist_camera_is_deterministic() -> tuple[np.ndarray, np.ndarray, np.nda
     assert np.allclose(obs_a, obs_b)
     assert reward_a == reward_b and done_a == done_b
     return frames[0], np.stack(obs), np.stack(actions)
+
+
+def test_grasp_alignment_is_enforced() -> None:
+    model = load_stack_model()
+    cfg = StackConfig(
+        randomize=True,
+        randomize_yaw=True,
+        include_yaw=True,
+        require_grasp_alignment=True,
+        grasp_alignment_tol=np.deg2rad(10.0),
+    )
+    env = FrankaStackEnv(cfg, seed=7, model=model)
+    env.reset(seed=7)
+
+    def square_distance_to_zero(yaw: float) -> float:
+        return abs((yaw + np.pi / 4) % (np.pi / 2) - np.pi / 4)
+
+    name = max(CUBE_NAMES, key=lambda item: square_distance_to_zero(env.block_yaw(item)))
+    assert square_distance_to_zero(env.block_yaw(name)) > cfg.grasp_alignment_tol
+    cube = env.cube_pos(name)
+    grasp_site_z = 2.0 * cfg.block_half[2] + 0.02
+    ik = StackIK(env)
+    q_above = ik.solve_down(np.array([cube[0], cube[1], 0.30]), HOME_Q, yaw=0.0)
+    q_misaligned = ik.solve_down(
+        np.array([cube[0], cube[1], grasp_site_z]),
+        q_above,
+        yaw=0.0,
+    )
+    env.last_action = np.concatenate([q_misaligned, [0.04]]).astype(np.float32)
+    _, _, _, rejected = env.step(
+        np.concatenate([q_misaligned, [0.0]]).astype(np.float32)
+    )
+    assert not env.grasped(name)
+    assert rejected["grasp_event"] and not rejected["grasp_aligned"]
+    assert rejected["grasp_yaw_error_rad"] > cfg.grasp_alignment_tol
+
+    aligned_yaw = float(
+        (env.block_yaw(name) + np.pi / 4) % (np.pi / 2) - np.pi / 4
+    )
+    q_aligned = ik.solve_down(
+        np.array([cube[0], cube[1], grasp_site_z]),
+        q_above,
+        yaw=aligned_yaw,
+    )
+    env.reset(seed=7)
+    env.last_action = np.concatenate([q_aligned, [0.04]]).astype(np.float32)
+    _, _, _, accepted = env.step(
+        np.concatenate([q_aligned, [0.0]]).astype(np.float32)
+    )
+    assert env.grasped(name)
+    assert accepted["grasp_event"] and accepted["grasp_aligned"]
+    assert accepted["grasp_yaw_error_rad"] <= cfg.grasp_alignment_tol
 
 
 def test_lerobot_roundtrip(image: np.ndarray, obs: np.ndarray, actions: np.ndarray) -> Path:
@@ -287,6 +352,8 @@ def test_advantage_conditioning_and_recap_grpo(dataset_root: Path) -> None:
 def main() -> None:
     image, obs, actions = test_wrist_camera_is_deterministic()
     print("PASS wrist camera / full-trajectory demo")
+    test_grasp_alignment_is_enforced()
+    print("PASS yaw-aligned planning / misaligned grasp rejection")
     test_runtime_camera_injection()
     print("PASS runtime wrist-camera injection without XML camera")
     dataset_root = test_lerobot_roundtrip(image, obs, actions)
