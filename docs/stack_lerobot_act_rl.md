@@ -2,7 +2,7 @@
 
 本页对应当前三色方块堆叠实验：不做课程学习，每局都执行完整的
 `绿 → 红 → 蓝` 全流程；采集关节角与腕部相机画面，按 LeRobot 0.7 数据集格式保存，
-然后训练图像条件 ACT 与 chunk-level RL 后处理。
+然后训练图像条件 ACT，并进行 RECAP+GRPO（默认）或 PPO 后处理。
 
 ## 1. 环境与完整示教
 
@@ -95,9 +95,11 @@ uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with m
 
 `WristProgressHead` 是小卷积网络 + MLP + sigmoid，输出 `[0,1]` 完成度。它使用与主策略
 一致的腕部图像、关节状态和可选环境状态，不使用未来信息。当前数据集上的 MAE 约为 0.011，
-闭环 rollout 上的平均 MAE 约为 0.036。
+BC 闭环 rollout 上的平均 MAE 约为 0.038，RECAP+GRPO 后约为 0.027。
 
-### 4.3 Chunk-level PPO
+### 4.3 Chunk-level PPO（可选对照）
+
+使用 `--rl-algorithm ppo` 启用。
 
 1. 将训练好的 BC ACT 深拷贝为高斯 chunk actor，每个 6 步 chunk 作为一次决策；
 2. 冻结的 BC 模型作为行为先验，对 actor 均值施加逐元素硬约束：
@@ -116,7 +118,37 @@ uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with m
 7. 每个评估点计算成功、速度、平滑度和 progress 的联合指标，保存最佳 actor；训练退化时
    回滚到最佳检查点。
 
-### 4.4 推理模式
+### 4.4 RECAP + GRPO（默认）
+
+默认 `--rl-algorithm recap_grpo` 复用仓库原有 `src/recap_grpo.py` 的核心信号：
+`classify_advantages`、`group_relative_advantages` 和 `grpo_surrogate_loss`，
+再把它们接到腕部图像 ACT 上：
+
+1. Actor 在 ACT encoder 的 latent 条件 token 上增加 3 类优势嵌入：
+   负优势（0）、中性优势（1）、正优势（2）；嵌入零初始化，因此训练起点与 BC 一致；
+2. LeRobot 数据集的 4,527 个有效动作 chunk 作为“中性优势”示教样本写入 replay，
+   用于保持基础行为；
+3. 普通 rollout 用中性优势类采样，经过训练期的特权 `StackCritic` 和 GAE 得到连续优势，
+   再用 `classify_advantages` 划分负/中性/正类并写入图像感知 replay；
+4. RECAP 更新在混合 replay 上同时优化：
+   - 按存储优势类别的动作条件化模仿损失；
+   - 中性优势条件均值对冻结 BC 参考的 behavior loss；
+5. GRPO 更新从相同环境快照（`snapshot/restore`）采样 `group_size` 个候选 chunk。
+   训练时会对每个环境组内做 relative advantage 标准化，并使用 clipped ratio
+   objective；初始观测/腕部图像只渲染一次并共享给同组候选，避免环境重建造成差异；
+6. Critic 先在 warmup 阶段充分拟合，再用更新后的 Critic 重算 GAE；
+7. 评估和部署使用正优势类别（与仓库原 `run_franka_recap_grpo.py` 的推理方式一致）。
+   checkpoint 同时保留冻结 BC 参考模型、ACT-RL actor 和 advantage embedding。
+
+实现位置：
+
+- `src/stack_recap_grpo.py`：图像感知 replay、RECAP 条件化更新、GRPO 同快照组采样；
+- `src/franka_stack_env.py`：`snapshot()/restore()`，包含 MuJoCo state、抓取状态与控制器历史；
+- `src/lerobot_stack_act.py`：ACT actor 的 advantage class embedding 与条件化 `mean/log_prob`。
+
+当前正式 checkpoint 位于 `results/franka/stack_lerobot/rl_recap_grpo/checkpoint.pt`。
+
+### 4.5 推理模式
 
 - `act_rl`：安全 clamp 模式。推理时同时运行 actor 与冻结 BC 参考模型，把均值约束在 BC
   附近，稳定性最好，但需要两次前向；
@@ -124,9 +156,31 @@ uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with m
 
 ## 5. 当前结果
 
-以下结果来自 `scripts/evaluate_franka_stack_lerobot_rl.py` 在 CPU 上对 16 个未见随机布局
-（seed 1000–1015）的确定性评估，完整 JSON 见
-`results/franka/stack_lerobot/rl/metrics.json`：
+以下 RECAP+GRPO 结果来自 `scripts/evaluate_franka_stack_lerobot_rl.py` 在 CPU 上对
+16 个未见随机布局（seed 1000–1015）的确定性评估，完整 JSON 见
+`results/franka/stack_lerobot/rl_recap_grpo/metrics.json`：
+
+| 指标 | ACT BC | RECAP+GRPO（clamp，正优势） | RECAP+GRPO（单前向，正优势） |
+| --- | ---: | ---: | ---: |
+| 成功率 | 100% | 100% | 100% |
+| 平均步数 | 196.06 | 197.06 | 198.69 |
+| 关节命令 jerk（不含夹爪） | 0.04031 | **0.03546** | **0.03474** |
+| 关节加速度均值 | 44.37 | **41.02** | **40.70** |
+| progress MAE | 0.03831 | **0.02773** | **0.02660** |
+| 推理吞吐（steps/s，参考） | 414 | 321 | 415 |
+
+解读：
+
+- RECAP+GRPO 保持 100% 完整堆叠成功率；
+- 相比 BC，关节 jerk 降低约 12%–14%，关节加速度降低约 7.5%–8.3%，progress MAE
+  降低约 28%–31%；
+- 当前 RECAP+GRPO 配置的平均路径比 BC 长 1–2.6 步（约 0.5%–1.3%）。也就是说，这一版
+  RECAP+GRPO 主要把优化收益放在平滑度和阶段完成度上，没有同时实现步数下降；速度优先
+  的对照实验可以提高时间奖励，但未能在保持平滑度收益的同时把步数降到 BC 以下。
+- clamp 版需要额外运行冻结参考模型，吞吐低于 BC；单前向版去掉参考前向，吞吐恢复到约
+  415 steps/s，同时保持同样的成功率和平滑度收益。
+
+保留的 chunk-level PPO 对照结果如下（`results/franka/stack_lerobot/rl/metrics.json`）：
 
 | 指标 | ACT BC | ACT-RL（clamp） | ACT-RL（单前向） |
 | --- | ---: | ---: | ---: |
@@ -137,7 +191,7 @@ uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with m
 | progress MAE | 0.03831 | **0.03624** | 0.03720 |
 | 推理吞吐（steps/s，参考） | 423 | 330 | 421 |
 
-解读：
+PPO 对照中：
 
 - 三种策略都保持 100% 完整堆叠成功率；
 - clamp 版在平滑度和 progress 精度上最好，但双前向降低了推理吞吐；
@@ -155,12 +209,25 @@ UV_OFFLINE=1 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
 uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
   python scripts/run_franka_stack_lerobot_rl.py \
   --dataset results/franka/stack_lerobot/dataset \
-  --output results/franka/stack_lerobot/rl
+  --rl-algorithm recap_grpo
 ```
 
-脚本会自动优先选择 MPS；也可传 `--device cpu`。只做 BC/评估时传
-`--rl-iterations 0`；从已有 checkpoint 继续 RL 时分别使用 `--init-checkpoint` 和
-`--init-actor-checkpoint`。
+脚本默认使用 RECAP+GRPO，输出目录为 `results/franka/stack_lerobot/rl_recap_grpo`；
+传入 `--rl-algorithm ppo` 可切换到 PPO，默认输出目录为 `results/franka/stack_lerobot/rl`。
+脚本会自动优先选择 MPS，也可传 `--device cpu`。只做 BC/评估时传 `--rl-iterations 0`；
+复用已有 BC/actor checkpoint 时使用 `--init-checkpoint` 和 `--init-actor-checkpoint`。
+RECAP+GRPO 可用 `--no-recap` / `--no-grpo` 做单分支消融。
+从已有 BC checkpoint 直接启动 RECAP+GRPO：
+
+```bash
+UV_OFFLINE=1 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
+uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
+  python scripts/run_franka_stack_lerobot_rl.py \
+  --dataset results/franka/stack_lerobot/dataset \
+  --init-checkpoint results/franka/stack_lerobot/bc/checkpoint.pt \
+  --bc-epochs 0 --progress-epochs 0 \
+  --rl-algorithm recap_grpo
+```
 
 ### 评估
 
@@ -168,7 +235,7 @@ uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with m
 UV_OFFLINE=1 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
 uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
   python scripts/evaluate_franka_stack_lerobot_rl.py \
-  --checkpoint results/franka/stack_lerobot/rl/checkpoint.pt \
+  --checkpoint results/franka/stack_lerobot/rl_recap_grpo/checkpoint.pt \
   --policies act,act_rl,act_rl_single_pass \
   --episodes 16 --device cpu
 ```
@@ -179,7 +246,7 @@ uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with m
 UV_OFFLINE=1 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
 uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
   python scripts/view_franka_stack_lerobot_rl.py \
-  --checkpoint results/franka/stack_lerobot/rl/checkpoint.pt \
+  --checkpoint results/franka/stack_lerobot/rl_recap_grpo/checkpoint.pt \
   --policy act_rl_single_pass --episodes 3
 ```
 
@@ -204,8 +271,13 @@ results/franka/stack_lerobot/
     checkpoint.pt              # 训练后的 BC ACT + progress 头
     metrics.json               # BC 训练与 MPS 评估
   rl/
-    checkpoint.pt              # BC 参考模型 + ACT-RL actor + progress 头
-    metrics.json               # CPU 16 个未见布局的最终对比
+    checkpoint.pt              # PPO 对照检查点
+    metrics.json               # PPO 对照：CPU 16 个未见布局的最终对比
+    eval_cpu_16.json           # 评估脚本原始输出
+    train_metrics.json         # 训练过程与 MPS 评估原始输出
+  rl_recap_grpo/
+    checkpoint.pt              # RECAP+GRPO 正式检查点（含 advantage embedding）
+    metrics.json               # 合并后的 CPU 16 布局评估 + 训练记录
     eval_cpu_16.json           # 评估脚本原始输出
     train_metrics.json         # 训练过程与 MPS 评估原始输出
 ```

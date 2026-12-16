@@ -28,6 +28,7 @@ from lerobot.utils.constants import OBS_ENV_STATE, OBS_STATE
 from src.franka_stack_demos import generate_stack_demos
 from src.franka_stack_env import (
     XML,
+    FrankaStackEnv,
     StackConfig,
     WRIST_CAMERA_NAME,
     WristCameraRenderer,
@@ -42,6 +43,8 @@ from src.lerobot_stack_act import (
     make_reference_mean,
     raw_obs_to_policy_batch,
 )
+from src.stack_recap_grpo import StackRecapGRPOTrainer
+from src.stack_rl import FrankaStackWristVectorEnv
 
 
 def test_wrist_camera_is_deterministic() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -77,6 +80,17 @@ def test_wrist_camera_is_deterministic() -> tuple[np.ndarray, np.ndarray, np.nda
     assert frames[0].shape == (64, 64, 3)
     assert np.array_equal(frames[0], frames[1])
     assert float(frames[0].std()) > 5.0
+
+    env = FrankaStackEnv(StackConfig(randomize=True), seed=7, model=model)
+    env.reset(seed=7)
+    snapshot = env.snapshot()
+    action = np.zeros(8, dtype=np.float32)
+    action[7] = 0.04
+    obs_a, reward_a, done_a, _ = env.step(action)
+    env.restore(snapshot)
+    obs_b, reward_b, done_b, _ = env.step(action)
+    assert np.allclose(obs_a, obs_b)
+    assert reward_a == reward_b and done_a == done_b
     return frames[0], np.stack(obs), np.stack(actions)
 
 
@@ -102,14 +116,14 @@ def test_lerobot_roundtrip(image: np.ndarray, obs: np.ndarray, actions: np.ndarr
         robot_type="franka",
         use_videos=True,
     )
-    for i in range(4):
+    for i in range(8):
         ds.add_frame(
             {
-                OBS_STATE: torch.from_numpy(obs[i, :8]).float(),
-                OBS_ENV_STATE: torch.from_numpy(obs[i, 8:24]).float(),
+                OBS_STATE: torch.from_numpy(obs[i % len(obs), :8]).float(),
+                OBS_ENV_STATE: torch.from_numpy(obs[i % len(obs), 8:24]).float(),
                 IMAGE_KEY: image,
-                PROGRESS_KEY: torch.tensor([i / 3.0], dtype=torch.float32),
-                "action": torch.from_numpy(actions[i]).float(),
+                PROGRESS_KEY: torch.tensor([i / 7.0], dtype=torch.float32),
+                "action": torch.from_numpy(actions[i % len(actions)]).float(),
                 "task": "unit test stacking",
             }
         )
@@ -117,13 +131,13 @@ def test_lerobot_roundtrip(image: np.ndarray, obs: np.ndarray, actions: np.ndarr
     ds.finalize()
 
     loaded = LeRobotDataset(repo_id="local/actrl_unit_test", root=root)
-    assert len(loaded) == 4
+    assert len(loaded) == 8
     item = loaded[0]
     assert tuple(item[IMAGE_KEY].shape) == (3, 64, 64)
     assert item[IMAGE_KEY].min() >= 0.0 and item[IMAGE_KEY].max() <= 1.0
     arrays = load_stack_dataset(root, "local/actrl_unit_test", image_size=64)
-    assert arrays.frame_count == 4
-    assert arrays.sample_count == 4
+    assert arrays.frame_count == 8
+    assert arrays.sample_count == 8
     assert arrays.images.dtype == torch.uint8
     return root
 
@@ -182,15 +196,100 @@ def test_act_rl_actor_smoke() -> None:
     assert logp.shape == (2,) and torch.isfinite(logp).all()
 
 
+def test_advantage_conditioning_and_recap_grpo(dataset_root: Path) -> None:
+    policy = ACTPolicy(build_stack_act_config("cpu", image_size=64, use_vae=False))
+    policy.eval()
+    reference = make_reference_mean(policy, "cpu")
+    actor = LeRobotWristChunkActor(
+        policy,
+        device="cpu",
+        ref_mean_fn=reference,
+        joint_max_deviation=0.006,
+        gripper_max_deviation=0.08,
+        num_advantage_classes=3,
+    ).eval()
+    raw_obs = {
+        OBS_STATE: torch.zeros(2, 8),
+        OBS_ENV_STATE: torch.zeros(2, 16),
+        IMAGE_KEY: torch.rand(2, 3, 64, 64),
+    }
+    batch = raw_obs_to_policy_batch(raw_obs, device="cpu")
+    with torch.no_grad():
+        neutral = actor.mean(batch, advantage_class=actor.neutral_advantage_class)
+        positive_initial = actor.mean(
+            batch,
+            advantage_class=actor.positive_advantage_class,
+        )
+    assert torch.allclose(neutral, positive_initial, atol=1e-7)
+    with torch.no_grad():
+        actor.advantage_embedding.weight[actor.positive_advantage_class].fill_(0.05)
+    positive = actor.mean(batch, advantage_class=actor.positive_advantage_class)
+    assert not torch.allclose(neutral, positive)
+    loss = actor.mean(
+        batch,
+        advantage_class=torch.tensor([2, 2]),
+    ).sum()
+    loss.backward()
+    assert actor.advantage_embedding.weight.grad is not None
+    assert torch.isfinite(actor.advantage_embedding.weight.grad).all()
+
+    data = load_stack_dataset(dataset_root, "local/actrl_unit_test", image_size=64)
+    env = FrankaStackWristVectorEnv(
+        n_envs=1,
+        config=StackConfig(randomize=True),
+        seed=19,
+        image_size=64,
+    )
+    trainer = StackRecapGRPOTrainer(
+        actor=actor,
+        env=env,
+        ref_mean_fn=reference,
+        device="cpu",
+        chunk_steps=6,
+        horizon=1,
+        actor_lr=1e-6,
+        value_lr=1e-3,
+        behavior_loss_weight=0.2,
+        replay_capacity=64,
+        seed=0,
+    )
+    try:
+        demo_count = trainer.add_demonstrations(data, limit=4)
+        assert demo_count > 0
+        stats = trainer.train_step(
+            value_epochs=1,
+            value_batch_size=4,
+            recap_epochs=1,
+            recap_batch_size=4,
+            grpo_epochs=1,
+            group_size=2,
+            group_rollout_chunks=1,
+        )
+    finally:
+        env.close()
+    required = {
+        "mean_reward",
+        "value_loss",
+        "recap_action_loss",
+        "grpo_policy_loss",
+        "grpo_clipped_fraction",
+    }
+    assert required.issubset(stats)
+    assert all(torch.isfinite(torch.tensor(value)) for value in stats.values())
+    assert len(trainer.replay) >= demo_count
+
+
 def main() -> None:
     image, obs, actions = test_wrist_camera_is_deterministic()
     print("PASS wrist camera / full-trajectory demo")
     test_runtime_camera_injection()
     print("PASS runtime wrist-camera injection without XML camera")
-    test_lerobot_roundtrip(image, obs, actions)
+    dataset_root = test_lerobot_roundtrip(image, obs, actions)
     print("PASS LeRobot 0.7 dataset round-trip / chunk loader")
     test_act_rl_actor_smoke()
     print("PASS ACT-RL actor forward / backward")
+    test_advantage_conditioning_and_recap_grpo(dataset_root)
+    print("PASS advantage conditioning / RECAP replay / GRPO group step")
     print("all stack LeRobot tests passed")
 
 

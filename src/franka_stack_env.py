@@ -8,6 +8,7 @@ the LeRobot dataset and ACT-RL pipeline.
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -201,6 +202,58 @@ class FrankaStackEnv:
         self._prev_joint_vel = np.zeros(7, dtype=np.float64)
         self._prev_joint_acc = np.zeros(7, dtype=np.float64)
         return self.observe()
+
+    def snapshot(self) -> dict[str, object]:
+        """Capture the complete simulator and controller state for GRPO."""
+        data = mujoco.MjData(self.model)
+        mujoco.mj_copyData(data, self.model, self.data)
+        return {
+            "data": data,
+            "rng_state": copy.deepcopy(self.rng.bit_generator.state),
+            "last_action": None if self.last_action is None else self.last_action.copy(),
+            "t": int(self.t),
+            "stack_steps": int(self._stack_steps),
+            "last_progress": float(self._last_progress),
+            "prev_qpos": self._prev_qpos.copy(),
+            "prev_dq": self._prev_dq.copy(),
+            "prev_cmd_vel": self._prev_cmd_vel.copy(),
+            "prev_cmd_acc": self._prev_cmd_acc.copy(),
+            "prev_joint_vel": self._prev_joint_vel.copy(),
+            "prev_joint_acc": self._prev_joint_acc.copy(),
+            "grasped_name": self._grasped_name,
+            "grasp_rel_pos": (
+                None if self._grasp_rel_pos is None else self._grasp_rel_pos.copy()
+            ),
+            "grasp_rel_mat": (
+                None if self._grasp_rel_mat is None else self._grasp_rel_mat.copy()
+            ),
+        }
+
+    def restore(self, state: dict[str, object]) -> None:
+        """Restore a state captured by :meth:`snapshot` without resetting RNG."""
+        saved_data = state["data"]
+        if not isinstance(saved_data, mujoco.MjData):
+            raise ValueError("invalid FrankaStackEnv snapshot")
+        mujoco.mj_copyData(self.data, self.model, saved_data)
+        self.rng.bit_generator.state = copy.deepcopy(state["rng_state"])
+        last_action = state["last_action"]
+        self.last_action = (
+            None if last_action is None else np.asarray(last_action).copy()
+        )
+        self.t = int(state["t"])
+        self._stack_steps = int(state["stack_steps"])
+        self._last_progress = float(state["last_progress"])
+        self._prev_qpos = np.asarray(state["prev_qpos"]).copy()
+        self._prev_dq = np.asarray(state["prev_dq"]).copy()
+        self._prev_cmd_vel = np.asarray(state["prev_cmd_vel"]).copy()
+        self._prev_cmd_acc = np.asarray(state["prev_cmd_acc"]).copy()
+        self._prev_joint_vel = np.asarray(state["prev_joint_vel"]).copy()
+        self._prev_joint_acc = np.asarray(state["prev_joint_acc"]).copy()
+        self._grasped_name = state["grasped_name"]
+        rel_pos = state["grasp_rel_pos"]
+        rel_mat = state["grasp_rel_mat"]
+        self._grasp_rel_pos = None if rel_pos is None else np.asarray(rel_pos).copy()
+        self._grasp_rel_mat = None if rel_mat is None else np.asarray(rel_mat).copy()
 
     def cube_pos(self, name: str) -> np.ndarray:
         return self.data.body(name).xpos.copy()
@@ -460,6 +513,28 @@ class FrankaStackVectorEnv:
                 self.envs[i].reset()
                 self.done[i] = False
                 self.t[i] = 0
+
+    def snapshot(self) -> dict[str, object]:
+        """Capture all worker states and episode counters for GRPO groups."""
+        return {
+            "envs": [env.snapshot() for env in self.envs],
+            "done": self.done.copy(),
+            "t": self.t.copy(),
+            "episodes": int(self.episodes),
+            "episode_successes": int(self.episode_successes),
+        }
+
+    def restore(self, state: dict[str, object]) -> None:
+        """Restore a snapshot created by :meth:`snapshot`."""
+        saved_envs = state["envs"]
+        if not isinstance(saved_envs, list) or len(saved_envs) != self.n:
+            raise ValueError("invalid FrankaStackVectorEnv snapshot")
+        for env, saved_env in zip(self.envs, saved_envs):
+            env.restore(saved_env)
+        self.done = np.asarray(state["done"], dtype=bool).copy()
+        self.t = np.asarray(state["t"], dtype=np.int64).copy()
+        self.episodes = int(state["episodes"])
+        self.episode_successes = int(state["episode_successes"])
 
     def observe(self) -> np.ndarray:
         return np.stack([env.observe() for env in self.envs]).astype(np.float32)

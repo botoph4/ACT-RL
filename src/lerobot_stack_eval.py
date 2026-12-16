@@ -201,8 +201,18 @@ def load_stack_checkpoint(
     progress_head.eval()
 
     actor = None
+    algorithm = "ppo"
+    num_advantage_classes = 0
+    deployment_advantage_class: int | None = None
     if "actor" in checkpoint:
         rl_config = checkpoint.get("rl_config", {})
+        algorithm = str(rl_config.get("algorithm", "ppo"))
+        num_advantage_classes = int(
+            rl_config.get(
+                "num_advantage_classes",
+                3 if algorithm == "recap_grpo" else 0,
+            )
+        )
         actor = LeRobotWristChunkActor(
             policy,
             device=device,
@@ -211,9 +221,17 @@ def load_stack_checkpoint(
             ref_mean_fn=reference_mean,
             joint_max_deviation=float(rl_config.get("max_deviation", 0.006)),
             gripper_max_deviation=float(rl_config.get("gripper_max_deviation", 0.08)),
+            num_advantage_classes=num_advantage_classes,
         ).to(device)
         actor.load_state_dict(checkpoint["actor"])
         actor.eval()
+        if "deployment_advantage_class" in rl_config:
+            raw_cls = rl_config["deployment_advantage_class"]
+            deployment_advantage_class = (
+                None if raw_cls is None else int(raw_cls)
+            )
+        elif num_advantage_classes >= 3:
+            deployment_advantage_class = actor.positive_advantage_class
 
     return {
         "checkpoint": checkpoint,
@@ -223,4 +241,7 @@ def load_stack_checkpoint(
         "actor": actor,
         "image_size": image_size,
         "use_env_state": use_env_state,
+        "algorithm": algorithm,
+        "num_advantage_classes": num_advantage_classes,
+        "deployment_advantage_class": deployment_advantage_class,
     }

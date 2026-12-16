@@ -372,12 +372,25 @@ class LeRobotWristChunkActor(nn.Module):
         ref_mean_fn=None,
         joint_max_deviation: float = 0.01,
         gripper_max_deviation: float = 0.1,
+        num_advantage_classes: int = 0,
     ):
         super().__init__()
         self.model = copy.deepcopy(policy.model).to(device)
         self.model.eval()
         self.model.requires_grad_(True)
         self.model.prefix_proj = nn.Linear(ACTION_DIM, self.model.config.dim_model)
+
+        if num_advantage_classes not in (0,) and num_advantage_classes < 3:
+            raise ValueError("num_advantage_classes must be 0 or at least 3")
+        self.num_advantage_classes = int(num_advantage_classes)
+        if self.num_advantage_classes > 0:
+            self.advantage_embedding = nn.Embedding(
+                self.num_advantage_classes,
+                self.model.config.dim_model,
+            )
+            nn.init.zeros_(self.advantage_embedding.weight)
+        else:
+            self.advantage_embedding = None
 
         std = torch.full((ACTION_DIM,), float(init_std), dtype=torch.float32)
         std[7] = float(gripper_std)
@@ -393,13 +406,52 @@ class LeRobotWristChunkActor(nn.Module):
         self.register_buffer("max_deviation", max_dev)
         self.eval()
 
-    def _encode_out(self, policy_batch: dict[str, torch.Tensor]):
+    @property
+    def neutral_advantage_class(self) -> int:
+        if self.num_advantage_classes < 3:
+            raise ValueError("actor has no advantage conditioning")
+        return (self.num_advantage_classes - 1) // 2
+
+    @property
+    def positive_advantage_class(self) -> int:
+        if self.num_advantage_classes < 3:
+            raise ValueError("actor has no advantage conditioning")
+        return self.num_advantage_classes - 1
+
+    def _advantage_tensor(
+        self,
+        advantage_class: int | torch.Tensor | None,
+        batch_size: int,
+        device: torch.device,
+    ) -> torch.Tensor | None:
+        if self.advantage_embedding is None:
+            if advantage_class is not None:
+                raise ValueError("actor has no advantage conditioning")
+            return None
+        if advantage_class is None:
+            advantage_class = self.neutral_advantage_class
+        cls = torch.as_tensor(advantage_class, device=device, dtype=torch.long)
+        if cls.ndim == 0:
+            cls = cls.expand(batch_size)
+        if cls.ndim != 1 or cls.shape[0] != batch_size:
+            raise ValueError("advantage_class must be scalar or have shape [batch]")
+        return cls.clamp(0, self.num_advantage_classes - 1)
+
+    def _encode_out(
+        self,
+        policy_batch: dict[str, torch.Tensor],
+        advantage_class: int | torch.Tensor | None = None,
+    ):
         model = self.model
         state = policy_batch[OBS_STATE]
         b = state.shape[0]
         latent = torch.zeros(b, model.config.latent_dim, device=state.device)
 
-        tokens = [model.encoder_latent_input_proj(latent)]
+        latent_token = model.encoder_latent_input_proj(latent)
+        cls = self._advantage_tensor(advantage_class, b, state.device)
+        if cls is not None and self.advantage_embedding is not None:
+            latent_token = latent_token + self.advantage_embedding(cls)
+        tokens = [latent_token]
         pos_embed = list(model.encoder_1d_feature_pos_embed.weight.unsqueeze(1))
         if model.config.robot_state_feature:
             tokens.append(model.encoder_robot_state_input_proj(state))
@@ -429,9 +481,13 @@ class LeRobotWristChunkActor(nn.Module):
         policy_batch: dict[str, torch.Tensor],
         prefix: torch.Tensor | None = None,
         prefix_len: int = 0,
+        advantage_class: int | torch.Tensor | None = None,
     ) -> torch.Tensor:
         model = self.model
-        encoder_out, encoder_pos_embed = self._encode_out(policy_batch)
+        encoder_out, encoder_pos_embed = self._encode_out(
+            policy_batch,
+            advantage_class=advantage_class,
+        )
         state = policy_batch[OBS_STATE]
         b = state.shape[0]
         decoder_in = torch.zeros(
@@ -459,8 +515,14 @@ class LeRobotWristChunkActor(nn.Module):
         policy_batch: dict[str, torch.Tensor],
         prefix: torch.Tensor | None = None,
         prefix_len: int = 0,
+        advantage_class: int | torch.Tensor | None = None,
     ) -> torch.Tensor:
-        actions = self.mean_raw(policy_batch, prefix=prefix, prefix_len=prefix_len)
+        actions = self.mean_raw(
+            policy_batch,
+            prefix=prefix,
+            prefix_len=prefix_len,
+            advantage_class=advantage_class,
+        )
         if self.ref_mean_fn is not None:
             reference = self.ref_mean_fn(policy_batch)
             deviation = (actions - reference).clamp(-self.max_deviation, self.max_deviation)
@@ -476,8 +538,14 @@ class LeRobotWristChunkActor(nn.Module):
         c: int,
         prefix: torch.Tensor | None = None,
         prefix_len: int = 0,
+        advantage_class: int | torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        mean = self.mean(policy_batch, prefix=prefix, prefix_len=prefix_len)[:, :c]
+        mean = self.mean(
+            policy_batch,
+            prefix=prefix,
+            prefix_len=prefix_len,
+            advantage_class=advantage_class,
+        )[:, :c]
         dist = Normal(mean, self._std())
         sample = dist.rsample()
         logp = dist.log_prob(sample).sum(dim=(-1, -2))
@@ -489,8 +557,14 @@ class LeRobotWristChunkActor(nn.Module):
         actions: torch.Tensor,
         prefix: torch.Tensor | None = None,
         prefix_len: int = 0,
+        advantage_class: int | torch.Tensor | None = None,
     ) -> torch.Tensor:
-        mean = self.mean(policy_batch, prefix=prefix, prefix_len=prefix_len)[
+        mean = self.mean(
+            policy_batch,
+            prefix=prefix,
+            prefix_len=prefix_len,
+            advantage_class=advantage_class,
+        )[
             :, : actions.shape[1]
         ]
         return Normal(mean, self._std()).log_prob(actions).sum(dim=(-1, -2))

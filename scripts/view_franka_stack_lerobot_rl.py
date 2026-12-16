@@ -8,7 +8,7 @@ progress overlaid.
     OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
     uv run --offline --project /path/to/lerobot-v0.7 --with mujoco \
         python scripts/view_franka_stack_lerobot_rl.py \
-        --checkpoint results/franka/stack_lerobot/rl/checkpoint.pt \
+        --checkpoint results/franka/stack_lerobot/rl_recap_grpo/checkpoint.pt \
         --policy act_rl_single_pass --episodes 3
 """
 
@@ -59,7 +59,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--checkpoint",
         type=Path,
-        default=ROOT / "results/franka/stack_lerobot/rl/checkpoint.pt",
+        default=ROOT / "results/franka/stack_lerobot/rl_recap_grpo/checkpoint.pt",
     )
     parser.add_argument(
         "--policy",
@@ -116,18 +116,25 @@ def main() -> None:
 
     bundle = load_stack_checkpoint(args.checkpoint, device=device)
     actor = bundle["actor"]
+    deployment_class = bundle.get("deployment_advantage_class")
+
+    def conditioned_mean(policy_batch):
+        if deployment_class is None:
+            return actor.mean(policy_batch)
+        return actor.mean(policy_batch, advantage_class=deployment_class)
+
     if args.policy == "act":
         mean_fn = bundle["reference_mean"]
     elif args.policy == "act_rl":
         if actor is None:
             raise ValueError("Checkpoint has no ACT-RL actor")
         actor.ref_mean_fn = bundle["reference_mean"]
-        mean_fn = actor.mean
+        mean_fn = conditioned_mean
     else:
         if actor is None:
             raise ValueError("Checkpoint has no ACT-RL actor")
         actor.ref_mean_fn = None
-        mean_fn = actor.mean
+        mean_fn = conditioned_mean
 
     model = load_stack_model()
     cfg = StackConfig(randomize=True)

@@ -12,6 +12,7 @@
 - `franka_stack_env.py` / `franka_stack_demos.py`：Franka 三色方块环境、运行时腕部相机注入、完整绿→红→蓝示教；
 - `lerobot_stack_act.py`：LeRobot 0.7 数据加载、图像条件 ACT、progress 头、受限 chunk actor；
 - `stack_rl.py`：三色方块腕部图像向量环境、长时域 GAE 与 chunk-level PPO；
+- `stack_recap_grpo.py`：图像感知 RECAP replay、优势条件化更新与同快照 GRPO 组更新；
 - `lerobot_stack_eval.py`：统一策略评估、指标计算与 checkpoint 加载。
 
 ## 后续可拆分模块

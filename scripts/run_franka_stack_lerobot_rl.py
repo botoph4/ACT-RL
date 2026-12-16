@@ -8,7 +8,7 @@ recorded dataset, then runs:
 1. wrist-image LeRobot ACT behavior cloning;
 2. supervised 0-1 progress-head training;
 3. deterministic ACT baseline evaluation in MuJoCo;
-4. chunk-level PPO post-training around the frozen BC policy;
+4. RECAP+GRPO post-training (default) or chunk-level PPO around the frozen BC policy;
 5. deterministic ACT-RL evaluation with speed, smoothness, and progress metrics.
 
 Run::
@@ -17,7 +17,8 @@ Run::
     uv run --offline --project /path/to/lerobot-v0.7 --with mujoco \
         python scripts/run_franka_stack_lerobot_rl.py \
         --dataset results/franka/stack_lerobot/dataset \
-        --output results/franka/stack_lerobot/rl
+        --rl-algorithm recap_grpo \
+        --output results/franka/stack_lerobot/rl_recap_grpo
 """
 
 from __future__ import annotations
@@ -59,6 +60,7 @@ from src.lerobot_stack_act import (
     train_progress_head,
 )
 from src.lerobot_stack_eval import evaluate_policy, selection_score
+from src.stack_recap_grpo import StackRecapGRPOTrainer
 from src.stack_rl import FrankaStackWristVectorEnv, StackPPOTrainer
 
 
@@ -92,7 +94,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--output",
         type=Path,
-        default=ROOT / "results/franka/stack_lerobot/rl",
+        default=None,
     )
     parser.add_argument("--episodes-limit", type=int, default=None)
     parser.add_argument("--image-size", type=int, default=64)
@@ -123,6 +125,11 @@ def parse_args() -> argparse.Namespace:
         help="continue RL from an actor state while keeping --init-checkpoint as the BC reference",
     )
 
+    parser.add_argument(
+        "--rl-algorithm",
+        choices=["recap_grpo", "ppo"],
+        default="recap_grpo",
+    )
     parser.add_argument("--rl-iterations", type=int, default=18)
     parser.add_argument("--n-envs", type=int, default=8)
     parser.add_argument("--horizon", type=int, default=40)
@@ -130,6 +137,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--critic-epochs", type=int, default=12)
     parser.add_argument("--critic-batch", type=int, default=64)
     parser.add_argument("--critic-warmup", type=int, default=3)
+    parser.add_argument("--recap-epochs", type=int, default=2)
+    parser.add_argument("--recap-batch", type=int, default=64)
+    parser.add_argument("--grpo-epochs", type=int, default=2)
+    parser.add_argument("--group-size", type=int, default=4)
+    parser.add_argument("--group-rollout-chunks", type=int, default=2)
+    parser.add_argument("--positive-weight", type=float, default=1.0)
+    parser.add_argument("--replay-capacity", type=int, default=16_000)
+    parser.add_argument("--demo-replay-limit", type=int, default=None)
+    parser.add_argument("--use-recap", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--use-grpo", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--actor-lr", type=float, default=5e-6)
     parser.add_argument("--critic-lr", type=float, default=1e-3)
     parser.add_argument("--init-std", type=float, default=0.003)
@@ -164,6 +181,9 @@ def main() -> None:
         torch.set_num_threads(1)
     print(f"device: {device}")
 
+    if args.output is None:
+        folder = "rl_recap_grpo" if args.rl_algorithm == "recap_grpo" else "rl"
+        args.output = ROOT / "results/franka/stack_lerobot" / folder
     args.output.mkdir(parents=True, exist_ok=True)
     print(f"loading LeRobot 0.7 stack dataset: {args.dataset}")
     data = load_stack_dataset(
@@ -248,6 +268,7 @@ def main() -> None:
 
     rl_history: list[dict[str, float]] = []
     final_eval = None
+    demo_replay_count = 0
     checkpoint: dict = {
         "model_type": "lerobot_act_wrist_stack",
         "policy": policy.state_dict(),
@@ -271,6 +292,7 @@ def main() -> None:
     }
 
     if args.rl_iterations > 0:
+        is_recap = args.rl_algorithm == "recap_grpo"
         actor = LeRobotWristChunkActor(
             policy,
             device=device,
@@ -279,31 +301,86 @@ def main() -> None:
             ref_mean_fn=reference_mean,
             joint_max_deviation=args.max_deviation,
             gripper_max_deviation=args.gripper_max_deviation,
+            num_advantage_classes=3 if is_recap else 0,
         )
         if args.init_actor_checkpoint is not None:
             previous = torch.load(args.init_actor_checkpoint, map_location=device)
             if "actor" not in previous:
                 raise ValueError(f"No actor state in {args.init_actor_checkpoint}")
-            actor.load_state_dict(previous["actor"])
-            print(f"continued RL actor from {args.init_actor_checkpoint}")
+            loaded = actor.load_state_dict(previous["actor"], strict=False)
+            incompatible_missing = [
+                key
+                for key in loaded.missing_keys
+                if not key.startswith("advantage_embedding.")
+            ]
+            incompatible_unexpected = [
+                key
+                for key in loaded.unexpected_keys
+                if not key.startswith("advantage_embedding.")
+            ]
+            if incompatible_missing or incompatible_unexpected:
+                raise RuntimeError(
+                    "incompatible actor checkpoint: "
+                    f"missing={incompatible_missing}, unexpected={incompatible_unexpected}"
+                )
+            if loaded.missing_keys or loaded.unexpected_keys:
+                print(
+                    "loaded compatible actor weights; advantage embedding was "
+                    "initialized for the selected algorithm"
+                )
+            else:
+                print(f"continued RL actor from {args.init_actor_checkpoint}")
+
+        def actor_eval_mean(policy_batch):
+            if is_recap:
+                return actor.mean(
+                    policy_batch,
+                    advantage_class=actor.positive_advantage_class,
+                )
+            return actor.mean(policy_batch)
+
         train_env = FrankaStackWristVectorEnv(
             n_envs=args.n_envs,
             config=eval_cfg,
             seed=2000 + args.seed,
             image_size=args.image_size,
         )
-        trainer = StackPPOTrainer(
-            actor=actor,
-            env=train_env,
-            ref_mean_fn=reference_mean,
-            device=device,
-            chunk_steps=EXEC,
-            horizon=args.horizon,
-            behavior_penalty=args.behavior_penalty,
-            behavior_loss_weight=args.behavior_weight,
-            actor_lr=args.actor_lr,
-            critic_lr=args.critic_lr,
-        )
+        if is_recap:
+            trainer = StackRecapGRPOTrainer(
+                actor=actor,
+                env=train_env,
+                ref_mean_fn=reference_mean,
+                device=device,
+                chunk_steps=EXEC,
+                horizon=args.horizon,
+                actor_lr=args.actor_lr,
+                value_lr=args.critic_lr,
+                behavior_loss_weight=args.behavior_weight,
+                replay_capacity=args.replay_capacity,
+                seed=args.seed,
+            )
+            demo_replay_count = trainer.add_demonstrations(
+                data,
+                advantage_class=actor.neutral_advantage_class,
+                limit=args.demo_replay_limit,
+            )
+            print(
+                f"seeded RECAP replay with {demo_replay_count} demonstration chunks "
+                f"(capacity={args.replay_capacity})"
+            )
+        else:
+            trainer = StackPPOTrainer(
+                actor=actor,
+                env=train_env,
+                ref_mean_fn=reference_mean,
+                device=device,
+                chunk_steps=EXEC,
+                horizon=args.horizon,
+                behavior_penalty=args.behavior_penalty,
+                behavior_loss_weight=args.behavior_weight,
+                actor_lr=args.actor_lr,
+                critic_lr=args.critic_lr,
+            )
 
         best_actor_state = {
             key: value.detach().cpu().clone() for key, value in actor.state_dict().items()
@@ -313,7 +390,7 @@ def main() -> None:
         best_iteration = 0
         if args.init_actor_checkpoint is not None:
             initial_actor_eval = evaluate_policy(
-                actor.mean,
+                actor_eval_mean,
                 progress_head,
                 config=eval_cfg,
                 image_size=args.image_size,
@@ -330,29 +407,50 @@ def main() -> None:
                     for key, value in actor.state_dict().items()
                 }
 
-        print("starting chunk-level PPO post-training...")
+        algorithm_label = "RECAP+GRPO" if is_recap else "PPO"
+        print(f"starting chunk-level {algorithm_label} post-training...")
         started = time.time()
         try:
             for iteration in range(args.rl_iterations):
                 critic_only = iteration < args.critic_warmup
-                stats = trainer.train_step(
-                    epochs=args.ppo_epochs,
-                    batch_size=256,
-                    critic_only=critic_only,
-                    critic_epochs=args.critic_epochs,
-                    critic_batch_size=args.critic_batch,
-                )
+                if is_recap:
+                    stats = trainer.train_step(
+                        value_epochs=args.critic_epochs,
+                        value_batch_size=args.critic_batch,
+                        recap_epochs=args.recap_epochs,
+                        recap_batch_size=args.recap_batch,
+                        grpo_epochs=args.grpo_epochs,
+                        group_size=args.group_size,
+                        group_rollout_chunks=args.group_rollout_chunks,
+                        positive_weight=args.positive_weight,
+                        use_recap=args.use_recap and not critic_only,
+                        use_grpo=args.use_grpo and not critic_only,
+                    )
+                else:
+                    stats = trainer.train_step(
+                        epochs=args.ppo_epochs,
+                        batch_size=256,
+                        critic_only=critic_only,
+                        critic_epochs=args.critic_epochs,
+                        critic_batch_size=args.critic_batch,
+                    )
                 rl_history.append(stats)
                 if (
                     iteration % 5 == 0
                     or iteration == args.rl_iterations - 1
                     or args.rl_iterations == 1
                 ):
+                    update_detail = (
+                        f"recap={stats.get('recap_action_loss', 0.0):.4f} "
+                        f"grpo={stats.get('grpo_policy_loss', 0.0):.4f}"
+                        if is_recap
+                        else f"policy={stats.get('policy_loss', 0.0):.4f}"
+                    )
                     print(
                         f"RL iter {iteration + 1}/{args.rl_iterations}"
                         f"{' [critic warmup]' if critic_only else ''}: "
                         f"reward={stats['mean_reward']:.4f} "
-                        f"policy={stats['policy_loss']:.4f} "
+                        f"{update_detail} "
                         f"value={stats['value_loss']:.4f} "
                         f"success={stats['train_success_rate']:.3f} "
                         f"episodes={int(stats['episodes'])} "
@@ -365,7 +463,7 @@ def main() -> None:
                     and (iteration + 1) < args.rl_iterations
                 ):
                     interim = evaluate_policy(
-                        actor.mean,
+                        actor_eval_mean,
                         progress_head,
                         config=eval_cfg,
                         image_size=args.image_size,
@@ -388,7 +486,7 @@ def main() -> None:
 
         print("evaluating deterministic ACT-RL policy...")
         last_eval = evaluate_policy(
-            actor.mean,
+            actor_eval_mean,
             progress_head,
             config=eval_cfg,
             image_size=args.image_size,
@@ -414,7 +512,7 @@ def main() -> None:
         # checkpoint for both modes.
         actor.ref_mean_fn = None
         single_pass_eval = evaluate_policy(
-            actor.mean,
+            actor_eval_mean,
             progress_head,
             config=eval_cfg,
             image_size=args.image_size,
@@ -426,6 +524,11 @@ def main() -> None:
         checkpoint["actor"] = actor.state_dict()
         checkpoint["single_pass_eval"] = single_pass_eval
         checkpoint["rl_config"] = {
+            "algorithm": args.rl_algorithm,
+            "num_advantage_classes": 3 if is_recap else 0,
+            "deployment_advantage_class": (
+                actor.positive_advantage_class if is_recap else None
+            ),
             "max_deviation": args.max_deviation,
             "gripper_max_deviation": args.gripper_max_deviation,
             "init_std": args.init_std,
@@ -436,6 +539,16 @@ def main() -> None:
             "behavior_penalty": args.behavior_penalty,
             "behavior_weight": args.behavior_weight,
             "critic_warmup": args.critic_warmup,
+            "recap_epochs": args.recap_epochs,
+            "recap_batch": args.recap_batch,
+            "grpo_epochs": args.grpo_epochs,
+            "group_size": args.group_size,
+            "group_rollout_chunks": args.group_rollout_chunks,
+            "positive_weight": args.positive_weight,
+            "replay_capacity": args.replay_capacity,
+            "demo_replay_count": demo_replay_count,
+            "use_recap": args.use_recap,
+            "use_grpo": args.use_grpo,
             "selected_iteration": best_iteration,
         }
 
@@ -470,6 +583,8 @@ def main() -> None:
             "mse": progress_history,
         },
         "baseline_act": baseline,
+        "rl_algorithm": args.rl_algorithm,
+        "demo_replay_count": demo_replay_count if args.rl_iterations > 0 else 0,
         "act_rl": final_eval,
         "act_rl_single_pass": single_pass_eval if args.rl_iterations > 0 else None,
         "selected_iteration": best_iteration if args.rl_iterations > 0 else None,

@@ -6,7 +6,7 @@ Examples::
     OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
     uv run --offline --project /path/to/lerobot-v0.7 --with mujoco \
         python scripts/evaluate_franka_stack_lerobot_rl.py \
-        --checkpoint results/franka/stack_lerobot/rl/checkpoint.pt \
+        --checkpoint results/franka/stack_lerobot/rl_recap_grpo/checkpoint.pt \
         --episodes 16 --device cpu
 """
 
@@ -38,7 +38,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--checkpoint",
         type=Path,
-        default=ROOT / "results/franka/stack_lerobot/rl/checkpoint.pt",
+        default=ROOT / "results/franka/stack_lerobot/rl_recap_grpo/checkpoint.pt",
     )
     parser.add_argument(
         "--policies",
@@ -74,6 +74,13 @@ def main() -> None:
 
     bundle = load_stack_checkpoint(args.checkpoint, device=device)
     actor = bundle["actor"]
+    deployment_class = bundle.get("deployment_advantage_class")
+
+    def eval_actor_mean(policy_batch):
+        if deployment_class is None:
+            return actor.mean(policy_batch)
+        return actor.mean(policy_batch, advantage_class=deployment_class)
+
     policies = [item.strip() for item in args.policies.split(",") if item.strip()]
     results: dict[str, dict[str, float]] = {}
     cfg = StackConfig(randomize=args.randomize)
@@ -84,12 +91,12 @@ def main() -> None:
             if actor is None:
                 raise ValueError("Checkpoint has no actor for act_rl")
             actor.ref_mean_fn = bundle["reference_mean"]
-            mean_fn = actor.mean
+            mean_fn = eval_actor_mean
         elif policy_name == "act_rl_single_pass":
             if actor is None:
                 raise ValueError("Checkpoint has no actor for act_rl_single_pass")
             actor.ref_mean_fn = None
-            mean_fn = actor.mean
+            mean_fn = eval_actor_mean
         else:
             raise ValueError(f"Unknown policy {policy_name!r}")
         metrics = evaluate_policy(

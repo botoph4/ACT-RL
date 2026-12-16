@@ -193,7 +193,7 @@ uv run --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
 1. 在 LeRobot 0.7 数据上训练腕部图像 ACT；
 2. 训练 0–1 progress 头；
 3. 在 MuJoCo 中评估 ACT 基线；
-4. 冻结 BC 作为行为先验，做 chunk-level PPO 后训练；
+4. 冻结 BC 作为行为先验，默认做 RECAP+GRPO 后训练（`--rl-algorithm ppo` 保留 PPO 对照）；
 5. 在未见随机布局上比较 BC、带 clamp 的 ACT-RL 和单前向 ACT-RL。
 
 完整说明、复现命令与结果见
@@ -211,4 +211,5 @@ uv run --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
 ```
 
 旧版项目内 ACT 的指标写入 `results/franka/stack/metrics.json`；新的 LeRobot ACT-RL 实验
-写入 `results/franka/stack_lerobot/rl/metrics.json`。
+默认写入 `results/franka/stack_lerobot/rl_recap_grpo/metrics.json`
+（PPO 对照写入 `results/franka/stack_lerobot/rl/metrics.json`）。

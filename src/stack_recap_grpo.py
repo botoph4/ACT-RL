@@ -1,0 +1,697 @@
+"""RECAP + GRPO post-training for wrist-image LeRobot ACT.
+
+This adapts the repository's scalar-observation RECAP/GRPO recipe to the
+three-block wrist-camera task while reusing its:
+
+* ``classify_advantages`` (negative / neutral / positive conditioning labels);
+* ``group_relative_advantages`` (per-snapshot GRPO standardization);
+* ``grpo_surrogate_loss`` (clipped policy-ratio objective).
+
+The replay buffer is image-aware and keeps rendered frames as ``uint8`` to
+avoid storing a separate float copy for every demonstration/rollout row.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from collections.abc import Callable
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from lerobot.utils.constants import OBS_ENV_STATE, OBS_STATE
+
+from .lerobot_stack_act import (
+    ACTION_DIM,
+    ACTION_SCALE,
+    ENV_STATE_DIM,
+    IMAGE_KEY,
+    PROGRESS_KEY,
+    ROBOT_STATE_DIM,
+    StackDatasetArrays,
+    LeRobotWristChunkActor,
+    raw_obs_to_policy_batch,
+    unscale_actions,
+)
+from .recap_grpo import (
+    classify_advantages,
+    group_relative_advantages,
+    grpo_surrogate_loss,
+)
+from .stack_rl import FrankaStackWristVectorEnv, StackCritic
+
+
+CRITIC_KEYS = (OBS_STATE, OBS_ENV_STATE, PROGRESS_KEY)
+
+
+def _obs_numpy_to_raw(
+    obs: dict[str, np.ndarray],
+    device: str | torch.device,
+) -> dict[str, torch.Tensor]:
+    """Convert env numpy obs to raw tensors, keeping images as uint8."""
+    raw: dict[str, torch.Tensor] = {}
+    for key, value in obs.items():
+        tensor = torch.from_numpy(np.asarray(value)).to(device)
+        raw[key] = tensor if key == IMAGE_KEY else tensor.float()
+    return raw
+
+
+def _vector_obs(
+    env: FrankaStackWristVectorEnv,
+    device: str | torch.device,
+) -> dict[str, torch.Tensor]:
+    """Read only vector critic/state observations (no wrist rendering)."""
+    obs = env.observe()
+    return {
+        OBS_STATE: torch.from_numpy(
+            obs[:, :ROBOT_STATE_DIM].astype(np.float32, copy=True)
+        ).to(device),
+        OBS_ENV_STATE: torch.from_numpy(
+            obs[:, ROBOT_STATE_DIM : ROBOT_STATE_DIM + ENV_STATE_DIM].astype(
+                np.float32, copy=True
+            )
+        ).to(device),
+        PROGRESS_KEY: torch.tensor(
+            [[env.envs[i].progress()] for i in range(env.n)],
+            dtype=torch.float32,
+            device=device,
+        ),
+    }
+
+
+def _stack_obs(obs_list: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
+    return {key: torch.stack([obs[key] for obs in obs_list], dim=0) for key in obs_list[0]}
+
+
+def _flatten_obs(obs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Flatten the first two dimensions of a ``[groups, candidates, ...]`` dict."""
+    first = next(iter(obs.values()))
+    count = int(first.shape[0] * first.shape[1])
+    return {key: value.reshape(count, *value.shape[2:]) for key, value in obs.items()}
+
+
+def _critic_values(
+    critic: StackCritic,
+    obs: dict[str, torch.Tensor],
+) -> torch.Tensor:
+    """Evaluate a critic on vector fields only; returns ``[N]``."""
+    vector = {key: obs[key] for key in CRITIC_KEYS if key in obs}
+    return critic(vector)
+
+
+class StackChunkReplayBuffer:
+    """Image-aware chunk replay used by RECAP advantage conditioning."""
+
+    def __init__(self, capacity: int = 16_000):
+        if capacity <= 0:
+            raise ValueError("capacity must be positive")
+        self.rows: deque[dict[str, Any]] = deque(maxlen=capacity)
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+    def add_batch(
+        self,
+        batch: dict[str, Any],
+        advantage_class: torch.Tensor,
+        *,
+        source_id: int = 1,
+    ) -> None:
+        steps, envs = batch["reward"].shape
+        labels = advantage_class.reshape(steps, envs)
+        for t in range(steps):
+            for n in range(envs):
+                self.rows.append(
+                    {
+                        "obs": {
+                            key: value[t, n].detach().cpu()
+                            for key, value in batch["obs"].items()
+                        },
+                        "actions": batch["actions"][t, n].detach().cpu(),
+                        "reward": batch["reward"][t, n].detach().cpu(),
+                        "done": batch["done"][t, n].detach().cpu(),
+                        "advantage_class": labels[t, n].detach().cpu(),
+                        "source_id": torch.tensor(source_id, dtype=torch.long),
+                    }
+                )
+
+    def add_group_batch(
+        self,
+        groups: dict[str, torch.Tensor],
+        advantage_class: torch.Tensor,
+        *,
+        source_id: int = 2,
+    ) -> None:
+        group_count, candidates = groups["reward"].shape
+        labels = advantage_class.reshape(group_count, candidates)
+        for g in range(group_count):
+            for i in range(candidates):
+                self.rows.append(
+                    {
+                        "obs": {
+                            key: value[g, i].detach().cpu()
+                            for key, value in groups["obs"].items()
+                        },
+                        "actions": groups["actions"][g, i].detach().cpu(),
+                        "reward": groups["reward"][g, i].detach().cpu(),
+                        "done": groups["done"][g, i].detach().cpu(),
+                        "advantage_class": labels[g, i].detach().cpu(),
+                        "source_id": torch.tensor(source_id, dtype=torch.long),
+                    }
+                )
+
+    def sample(
+        self,
+        batch_size: int,
+        generator: torch.Generator | None = None,
+    ) -> dict[str, Any]:
+        if not self.rows:
+            raise ValueError("cannot sample from an empty replay buffer")
+        count = min(int(batch_size), len(self.rows))
+        indices = torch.randint(len(self.rows), (count,), generator=generator)
+        rows = [self.rows[int(i)] for i in indices]
+        obs = {
+            key: torch.stack([row["obs"][key] for row in rows])
+            for key in rows[0]["obs"]
+        }
+        return {
+            "obs": obs,
+            "actions": torch.stack([row["actions"] for row in rows]),
+            "reward": torch.stack([row["reward"] for row in rows]),
+            "done": torch.stack([row["done"] for row in rows]),
+            "advantage_class": torch.stack([row["advantage_class"] for row in rows]),
+            "source_id": torch.stack([row["source_id"] for row in rows]),
+        }
+
+
+class StackRecapGRPOTrainer:
+    """Advantage-conditioned RECAP replay plus same-snapshot GRPO updates."""
+
+    def __init__(
+        self,
+        *,
+        actor: LeRobotWristChunkActor,
+        env: FrankaStackWristVectorEnv,
+        ref_mean_fn: Callable[[dict[str, torch.Tensor]], torch.Tensor],
+        device: str | torch.device = "cpu",
+        chunk_steps: int = 6,
+        horizon: int = 40,
+        gamma: float = 0.995,
+        gae_lambda: float = 0.95,
+        clip_eps: float = 0.2,
+        actor_lr: float = 5e-6,
+        value_lr: float = 1e-3,
+        behavior_loss_weight: float = 0.2,
+        replay_capacity: int = 16_000,
+        critic_hidden: int = 128,
+        seed: int = 0,
+    ):
+        if getattr(actor, "num_advantage_classes", 0) < 3:
+            raise ValueError(
+                "StackRecapGRPOTrainer requires an actor with negative/neutral/positive "
+                "advantage classes"
+            )
+        self.device = torch.device(device)
+        self.actor = actor.to(self.device)
+        # Policy-ratio estimates must stay deterministic; dropout is disabled
+        # while parameters remain trainable.
+        self.actor.eval()
+        self.env = env
+        self.ref_mean_fn = ref_mean_fn
+        self.c = int(chunk_steps)
+        self.horizon = int(horizon)
+        self.gamma = float(gamma)
+        self.lam = float(gae_lambda)
+        self.clip_eps = float(clip_eps)
+        self.behavior_loss_weight = float(behavior_loss_weight)
+        self.critic = StackCritic(hidden=critic_hidden).to(self.device)
+        self.actor_opt = torch.optim.Adam(self.actor.parameters(), lr=actor_lr)
+        self.value_opt = torch.optim.Adam(self.critic.parameters(), lr=value_lr)
+        self.replay = StackChunkReplayBuffer(replay_capacity)
+        self.rng = torch.Generator(device="cpu")
+        self.rng.manual_seed(seed)
+
+    def add_demonstrations(
+        self,
+        data: StackDatasetArrays,
+        *,
+        advantage_class: int | None = None,
+        limit: int | None = None,
+    ) -> int:
+        """Seed the replay with full-dataset demonstration chunks.
+
+        Demonstrations default to the neutral advantage class (matching the
+        existing ``run_franka_recap_grpo.py`` recipe), so RECAP learns a stable
+        base policy while positive/negative classes are learned from rollouts.
+        """
+        valid = torch.nonzero(data.chunk_mask[:, : self.c].all(dim=1), as_tuple=False).squeeze(1)
+        if len(valid) == 0:
+            return 0
+        if limit is not None and limit < len(valid):
+            pick = torch.linspace(0, len(valid) - 1, int(limit)).round().long()
+            valid = valid[pick]
+
+        starts = data.chunk_indices[valid, 0]
+        action_ids = data.chunk_indices[valid, : self.c]
+        raw_obs = {
+            OBS_STATE: data.states[starts],
+            OBS_ENV_STATE: data.env_states[starts],
+            IMAGE_KEY: data.images[starts],
+            PROGRESS_KEY: data.progress[starts],
+        }
+        actions = data.actions[action_ids] * ACTION_SCALE
+        label = (
+            self.actor.neutral_advantage_class
+            if advantage_class is None
+            else int(advantage_class)
+        )
+        label_t = torch.tensor(label, dtype=torch.long)
+        count = int(len(valid))
+        for i in range(count):
+            self.replay.rows.append(
+                {
+                    "obs": {
+                        key: value[i].detach().cpu() for key, value in raw_obs.items()
+                    },
+                    "actions": actions[i].detach().cpu(),
+                    "reward": torch.tensor(0.0),
+                    "done": torch.tensor(False),
+                    "advantage_class": label_t.clone(),
+                    "source_id": torch.tensor(0, dtype=torch.long),
+                }
+            )
+        return count
+
+    def collect(self) -> dict[str, Any]:
+        """Collect ordinary chunk rollouts for critic learning and RECAP."""
+        self.env.reset_done()
+        obs_list: list[dict[str, torch.Tensor]] = []
+        next_obs_list: list[dict[str, torch.Tensor]] = []
+        action_list: list[torch.Tensor] = []
+        logp_list: list[torch.Tensor] = []
+        reward_list: list[torch.Tensor] = []
+        done_list: list[torch.Tensor] = []
+
+        for _ in range(self.horizon):
+            obs_raw = _obs_numpy_to_raw(self.env.observe_batch(), self.device)
+            policy_batch = raw_obs_to_policy_batch(obs_raw, device=self.device)
+            with torch.no_grad():
+                chunks, logp = self.actor.sample(
+                    policy_batch,
+                    self.c,
+                    advantage_class=self.actor.neutral_advantage_class,
+                )
+            raw_actions = unscale_actions(chunks)
+            chunk_reward = np.zeros(self.env.n, dtype=np.float32)
+            final_done = np.zeros(self.env.n, dtype=bool)
+            for k in range(self.c):
+                _, reward, done, _ = self.env.step(raw_actions[:, k].cpu().numpy())
+                chunk_reward += reward
+                if k == self.c - 1:
+                    final_done = done
+
+            next_vec = _vector_obs(self.env, self.device)
+            obs_list.append(obs_raw)
+            next_obs_list.append(next_vec)
+            action_list.append(chunks.detach())
+            logp_list.append(logp.detach())
+            reward_list.append(torch.from_numpy(chunk_reward).to(self.device))
+            done_list.append(torch.from_numpy(final_done).to(self.device))
+            self.env.reset_done()
+
+        return {
+            "obs": _stack_obs(obs_list),
+            "next_obs": _stack_obs(next_obs_list),
+            "actions": torch.stack(action_list),
+            "logp": torch.stack(logp_list),
+            "reward": torch.stack(reward_list),
+            "done": torch.stack(done_list).float(),
+        }
+
+    def advantages(self, batch: dict[str, Any]) -> torch.Tensor:
+        """Compute chunk-level GAE from vector critic observations."""
+        reward = batch["reward"]
+        done = batch["done"].float()
+        with torch.no_grad():
+            values = _critic_values(self.critic, _flatten_obs(batch["obs"])).reshape_as(
+                reward
+            )
+            next_values = _critic_values(
+                self.critic, _flatten_obs(batch["next_obs"])
+            ).reshape_as(reward)
+        gamma_chunk = self.gamma ** self.c
+        advantage = torch.zeros_like(reward)
+        running = torch.zeros(self.env.n, dtype=reward.dtype, device=self.device)
+        for t in reversed(range(self.horizon)):
+            not_done = 1.0 - done[t]
+            delta = (
+                reward[t] + gamma_chunk * next_values[t] * not_done - values[t]
+            )
+            running = delta + gamma_chunk * self.lam * not_done * running
+            advantage[t] = running
+        return advantage
+
+    def update_value(
+        self,
+        batch: dict[str, Any],
+        advantages: torch.Tensor,
+        *,
+        epochs: int = 12,
+        batch_size: int = 64,
+    ) -> float:
+        """Fit the privileged critic on the current GAE targets."""
+        vector_obs = {
+            key: value.reshape(-1, *value.shape[2:])
+            for key, value in batch["obs"].items()
+            if key in CRITIC_KEYS
+        }
+        with torch.no_grad():
+            old_value = _critic_values(self.critic, vector_obs).reshape_as(
+                batch["reward"]
+            )
+            target = (old_value + advantages).reshape(-1)
+        losses: list[float] = []
+        for _ in range(epochs):
+            permutation = torch.randperm(target.shape[0], device=self.device)
+            for start in range(0, target.shape[0], batch_size):
+                ids = permutation[start : start + batch_size]
+                mini = {key: value[ids] for key, value in vector_obs.items()}
+                value = _critic_values(self.critic, mini)
+                loss = F.mse_loss(value, target[ids])
+                self.value_opt.zero_grad(set_to_none=True)
+                loss.backward()
+                nn.utils.clip_grad_norm_(self.critic.parameters(), 1.0)
+                self.value_opt.step()
+                losses.append(float(loss.item()))
+        return float(np.mean(losses)) if losses else 0.0
+
+    def recap_update(
+        self,
+        *,
+        epochs: int = 2,
+        batch_size: int = 64,
+        positive_weight: float = 1.0,
+    ) -> dict[str, float]:
+        """Advantage-conditioned imitation on the mixed replay."""
+        if len(self.replay) == 0:
+            return {
+                "recap_action_loss": 0.0,
+                "recap_behavior_loss": 0.0,
+                "recap_positive_fraction": 0.0,
+            }
+        losses: list[float] = []
+        anchors: list[float] = []
+        positive_fractions: list[float] = []
+        grad_norms: list[float] = []
+        for _ in range(epochs):
+            batch = self.replay.sample(batch_size, self.rng)
+            policy_batch = raw_obs_to_policy_batch(batch["obs"], device=self.device)
+            labels = batch["advantage_class"].to(self.device)
+            actions = batch["actions"].to(self.device)
+
+            predicted = self.actor.mean(policy_batch, advantage_class=labels)[
+                :, : self.c
+            ]
+            weights = torch.ones_like(labels, dtype=predicted.dtype)
+            weights = torch.where(
+                labels == self.actor.positive_advantage_class,
+                weights * positive_weight,
+                weights,
+            )
+            per_sample = (predicted - actions).pow(2).mean(dim=(-1, -2))
+            action_loss = (per_sample * weights).mean()
+
+            with torch.no_grad():
+                reference = self.ref_mean_fn(policy_batch)[:, : self.c]
+            neutral = self.actor.mean(
+                policy_batch,
+                advantage_class=self.actor.neutral_advantage_class,
+            )[:, : self.c]
+            behavior_loss = F.mse_loss(neutral, reference)
+            loss = action_loss + self.behavior_loss_weight * behavior_loss
+
+            self.actor_opt.zero_grad(set_to_none=True)
+            loss.backward()
+            grad_norms.append(
+                float(nn.utils.clip_grad_norm_(self.actor.parameters(), 1.0).item())
+            )
+            self.actor_opt.step()
+            losses.append(float(loss.item()))
+            anchors.append(float(behavior_loss.item()))
+            positive_fractions.append(
+                float(
+                    (labels == self.actor.positive_advantage_class).float().mean().item()
+                )
+            )
+        return {
+            "recap_action_loss": float(np.mean(losses)),
+            "recap_behavior_loss": float(np.mean(anchors)),
+            "recap_positive_fraction": float(np.mean(positive_fractions)),
+            "recap_grad_norm": float(np.mean(grad_norms)),
+        }
+
+    def collect_groups(
+        self,
+        group_size: int = 4,
+        rollout_chunks: int = 2,
+    ) -> dict[str, Any]:
+        """Sample candidates from identical frozen environment snapshots."""
+        if group_size < 2:
+            raise ValueError("GRPO requires group_size >= 2")
+        if rollout_chunks < 1:
+            raise ValueError("rollout_chunks must be >= 1")
+
+        self.env.reset_done()
+        snapshot = self.env.snapshot()
+        base_obs_np = self.env.observe_batch()
+        base_raw = _obs_numpy_to_raw(base_obs_np, self.device)
+
+        all_actions: list[torch.Tensor] = []
+        all_logp: list[torch.Tensor] = []
+        all_reward: list[torch.Tensor] = []
+        all_next_vec: list[dict[str, torch.Tensor]] = []
+        all_done: list[torch.Tensor] = []
+        try:
+            for _ in range(group_size):
+                self.env.restore(snapshot)
+                obs_raw = base_raw
+                reward_sum = np.zeros(self.env.n, dtype=np.float32)
+                done_any = np.zeros(self.env.n, dtype=bool)
+                first_actions: torch.Tensor | None = None
+                first_logp: torch.Tensor | None = None
+                final_vec: dict[str, torch.Tensor] | None = None
+
+                for stage in range(rollout_chunks):
+                    policy_batch = raw_obs_to_policy_batch(
+                        obs_raw,
+                        device=self.device,
+                    )
+                    with torch.no_grad():
+                        chunks, logp = self.actor.sample(
+                            policy_batch,
+                            self.c,
+                            advantage_class=self.actor.positive_advantage_class,
+                        )
+                    if stage == 0:
+                        first_actions = chunks.detach()
+                        first_logp = logp.detach()
+                    raw_actions = unscale_actions(chunks)
+                    for k in range(self.c):
+                        _, reward, done, _ = self.env.step(
+                            raw_actions[:, k].cpu().numpy()
+                        )
+                        reward_sum += reward
+                        done_any |= done
+
+                    if stage + 1 < rollout_chunks:
+                        obs_raw = _obs_numpy_to_raw(
+                            self.env.observe_batch(),
+                            self.device,
+                        )
+                    else:
+                        final_vec = _vector_obs(self.env, self.device)
+
+                assert first_actions is not None and first_logp is not None
+                assert final_vec is not None
+                all_actions.append(first_actions)
+                all_logp.append(first_logp)
+                all_reward.append(torch.from_numpy(reward_sum).to(self.device))
+                all_next_vec.append(final_vec)
+                all_done.append(torch.from_numpy(done_any).to(self.device))
+        finally:
+            self.env.restore(snapshot)
+
+        group_obs = {
+            key: value.unsqueeze(1).expand(
+                -1,
+                group_size,
+                *value.shape[1:],
+            )
+            for key, value in base_raw.items()
+        }
+        next_obs = {
+            key: torch.stack([item[key] for item in all_next_vec], dim=1)
+            for key in all_next_vec[0]
+        }
+        return {
+            "obs": group_obs,
+            "actions": torch.stack(all_actions, dim=1),
+            "logp": torch.stack(all_logp, dim=1),
+            "reward": torch.stack(all_reward, dim=1),
+            "next_obs": next_obs,
+            "done": torch.stack(all_done, dim=1),
+        }
+
+    def grpo_update(
+        self,
+        groups: dict[str, Any],
+        *,
+        group_size: int,
+        epochs: int = 2,
+        batch_size: int = 64,
+    ) -> dict[str, float]:
+        group_adv = group_relative_advantages(groups["reward"], group_size)
+        obs = _flatten_obs(groups["obs"])
+        actions = groups["actions"].reshape(-1, self.c, ACTION_DIM)
+        old_logp = groups["logp"].reshape(-1)
+        advantages = group_adv.reshape(-1)
+        total = advantages.shape[0]
+
+        losses: list[float] = []
+        clipped_fractions: list[float] = []
+        behavior_losses: list[float] = []
+        ratios: list[float] = []
+        grad_norms: list[float] = []
+        for _ in range(epochs):
+            permutation = torch.randperm(total, device=self.device)
+            for start in range(0, total, batch_size):
+                ids = permutation[start : start + batch_size]
+                raw_mini = {key: value[ids] for key, value in obs.items()}
+                policy_batch = raw_obs_to_policy_batch(
+                    raw_mini,
+                    device=self.device,
+                )
+                new_logp = self.actor.log_prob(
+                    policy_batch,
+                    actions[ids],
+                    advantage_class=self.actor.positive_advantage_class,
+                )
+                with torch.no_grad():
+                    ratio = torch.exp(new_logp - old_logp[ids])
+                    ratios.append(float(ratio.mean().item()))
+                policy_loss, clipped = grpo_surrogate_loss(
+                    new_logp,
+                    old_logp[ids],
+                    advantages[ids],
+                    self.clip_eps,
+                )
+                with torch.no_grad():
+                    reference = self.ref_mean_fn(policy_batch)[:, : self.c]
+                neutral = self.actor.mean(
+                    policy_batch,
+                    advantage_class=self.actor.neutral_advantage_class,
+                )[:, : self.c]
+                behavior_loss = F.mse_loss(neutral, reference)
+                loss = policy_loss + self.behavior_loss_weight * behavior_loss
+
+                self.actor_opt.zero_grad(set_to_none=True)
+                loss.backward()
+                grad_norms.append(
+                    float(
+                        nn.utils.clip_grad_norm_(
+                            self.actor.parameters(), 1.0
+                        ).item()
+                    )
+                )
+                self.actor_opt.step()
+                losses.append(float(policy_loss.item()))
+                clipped_fractions.append(float(clipped.item()))
+                behavior_losses.append(float(behavior_loss.item()))
+        return {
+            "grpo_policy_loss": float(np.mean(losses)),
+            "grpo_clipped_fraction": float(np.mean(clipped_fractions)),
+            "grpo_behavior_loss": float(np.mean(behavior_losses)),
+            "grpo_group_reward_std": float(
+                groups["reward"].std(dim=1, unbiased=False).mean().item()
+            ),
+            "grpo_ratio_mean": float(np.mean(ratios)),
+            "grpo_advantage_abs_mean": float(advantages.abs().mean().item()),
+            "grpo_actor_std": float(self.actor._std().mean().item()),
+            "grpo_grad_norm": float(np.mean(grad_norms)),
+        }
+
+    def train_step(
+        self,
+        *,
+        value_epochs: int = 12,
+        value_batch_size: int = 64,
+        recap_epochs: int = 2,
+        recap_batch_size: int = 64,
+        grpo_epochs: int = 2,
+        group_size: int = 4,
+        group_rollout_chunks: int = 2,
+        positive_weight: float = 1.0,
+        use_recap: bool = True,
+        use_grpo: bool = True,
+    ) -> dict[str, float]:
+        batch = self.collect()
+        initial_advantage = self.advantages(batch)
+        value_loss = self.update_value(
+            batch,
+            initial_advantage,
+            epochs=value_epochs,
+            batch_size=value_batch_size,
+        )
+        # Recompute advantages with the updated critic before assigning RECAP
+        # negative/neutral/positive labels.
+        advantage = self.advantages(batch)
+        labels = classify_advantages(advantage)
+        self.replay.add_batch(batch, labels, source_id=1)
+
+        stats: dict[str, float] = {
+            "mean_reward": float(batch["reward"].mean().item()),
+            "value_loss": float(value_loss),
+            "neutral_fraction": float(
+                (labels == self.actor.neutral_advantage_class).float().mean().item()
+            ),
+            "positive_fraction": float(
+                (labels == self.actor.positive_advantage_class).float().mean().item()
+            ),
+            "negative_fraction": float((labels == 0).float().mean().item()),
+            "recap_action_loss": 0.0,
+            "recap_behavior_loss": 0.0,
+            "recap_positive_fraction": 0.0,
+            "grpo_policy_loss": 0.0,
+            "grpo_clipped_fraction": 0.0,
+            "grpo_behavior_loss": 0.0,
+        }
+        if use_recap:
+            stats.update(
+                self.recap_update(
+                    epochs=recap_epochs,
+                    batch_size=recap_batch_size,
+                    positive_weight=positive_weight,
+                )
+            )
+        if use_grpo:
+            groups = self.collect_groups(
+                group_size=group_size,
+                rollout_chunks=group_rollout_chunks,
+            )
+            group_adv = group_relative_advantages(groups["reward"], group_size)
+            group_labels = classify_advantages(group_adv)
+            self.replay.add_group_batch(groups, group_labels, source_id=2)
+            stats.update(
+                self.grpo_update(
+                    groups,
+                    group_size=group_size,
+                    epochs=grpo_epochs,
+                    batch_size=recap_batch_size,
+                )
+            )
+        stats["train_success_rate"] = float(self.env.success_rate)
+        stats["episodes"] = float(self.env.episodes)
+        return stats

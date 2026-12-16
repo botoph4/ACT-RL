@@ -80,7 +80,7 @@ uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with m
   --episodes 20 --image-size 128 --randomize \
   --output results/franka/stack_lerobot/dataset --overwrite
 
-# 2. BC + ACT-RL 训练（自动优先使用 MPS）
+# 2. BC + RECAP+GRPO 训练（--rl-algorithm ppo 可切换 PPO）
 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
 uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
   python scripts/run_franka_stack_lerobot_rl.py
@@ -89,7 +89,7 @@ uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with m
 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
 uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
   python scripts/view_franka_stack_lerobot_rl.py \
-  --checkpoint results/franka/stack_lerobot/rl/checkpoint.pt \
+  --checkpoint results/franka/stack_lerobot/rl_recap_grpo/checkpoint.pt \
   --policy act_rl_single_pass --episodes 3
 ```
 
@@ -237,6 +237,7 @@ ACT-RL/
     design.md          # 网络结构、奖励、进度头、长程任务状态机
     experiments.md     # 分阶段实验与验收指标
     franka_lerobot.md  # Franka MuJoCo 与 LeRobot 0.7 集成
+    stack_lerobot_act_rl.md # 腕部相机 LeRobot 数据集与 RECAP+GRPO/PPO
   configs/
     act_rl.yaml        # 训练、RL、进度头的可读配置草案
   src/
@@ -250,6 +251,10 @@ ACT-RL/
     franka_stack_demos.py # 三色方块堆叠路径规划示教
     franka_gym.py      # Franka 的 Gymnasium 包装
     lerobot_act.py     # LeRobot 0.7 ACT 配置、BC 训练与 RL chunk actor
+    lerobot_stack_act.py # 图像条件 ACT、progress 头、advantage-conditioned actor
+    stack_rl.py        # 腕部相机向量环境与 chunk-level PPO
+    stack_recap_grpo.py # 图像 replay、RECAP 条件化与 GRPO 同快照组更新
+    lerobot_stack_eval.py # 统一评估与 checkpoint 加载
     act_prefix.py      # PrefixACTVAE：训练时动作前缀条件
     prefix_rl.py       # 前缀条件的高斯 chunk actor 与 suffix-only PPO
   scripts/
@@ -263,6 +268,11 @@ ACT-RL/
     run_recap_grpo.py      # 点质量环境 RECAP + GRPO 端到端入口
     run_franka_recap_grpo.py # Franka ACT + RECAP + GRPO
     run_franka_stack.py      # Franka 三色方块 ACT + chunk-level PPO
+    record_franka_stack_lerobot.py # 录制 LeRobot 0.7 腕部相机数据集
+    run_franka_stack_lerobot_rl.py # LeRobot ACT + RECAP+GRPO/PPO 训练
+    evaluate_franka_stack_lerobot_rl.py # 策略评估
+    view_franka_stack_lerobot_rl.py # 世界视角 + 腕部相机推理查看
+    test_stack_lerobot.py  # 腕部相机、数据集与 RECAP+GRPO 冒烟测试
     view_franka_stack_demos.py # 三色方块脚本示教实时查看器
     monitor_recap_grpo.py  # 把训练文本日志桥接到 TensorBoard
     run_prefix_demo.py     # 训练时动作前缀条件的最小验证
@@ -295,6 +305,7 @@ ACT-RL/
       lerobot_rl/        # LeRobot ACT-RL 的 Franka 输出
       prefix/            # Franka 前缀条件实验输出
       recap_grpo/        # Franka RECAP+GRPO 输出与 checkpoint
+      stack_lerobot/     # 三色方块腕部相机 LeRobot 数据、BC 与 RECAP+GRPO/PPO 结果
 ```
 
 ## 关键结论
