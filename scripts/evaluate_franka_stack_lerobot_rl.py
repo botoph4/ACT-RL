@@ -50,6 +50,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device", default="auto", choices=["auto", "cpu", "mps", "cuda"])
     parser.add_argument("--randomize", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument(
+        "--randomize-yaw",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+    parser.add_argument(
         "--output",
         type=Path,
         default=None,
@@ -83,7 +88,11 @@ def main() -> None:
 
     policies = [item.strip() for item in args.policies.split(",") if item.strip()]
     results: dict[str, dict[str, float]] = {}
-    cfg = StackConfig(randomize=args.randomize)
+    cfg = StackConfig(
+        randomize=args.randomize,
+        randomize_yaw=args.randomize_yaw and bundle["include_yaw"],
+        include_yaw=bundle["include_yaw"],
+    )
     for policy_name in policies:
         if policy_name == "act":
             mean_fn = bundle["reference_mean"]
@@ -119,6 +128,8 @@ def main() -> None:
         "episodes": args.episodes,
         "seed": args.seed,
         "randomize": args.randomize,
+        "randomize_yaw": args.randomize_yaw and bundle["include_yaw"],
+        "env_state_dim": bundle["env_state_dim"],
         "image_size": bundle["image_size"],
         "results": results,
     }

@@ -48,7 +48,6 @@ from src.franka_stack_env import StackConfig
 from src.lerobot_stack_act import (
     ACTION_DIM,
     CHUNK,
-    ENV_STATE_DIM,
     EXEC,
     ROBOT_STATE_DIM,
     LeRobotWristChunkActor,
@@ -70,9 +69,14 @@ def set_seed(seed: int) -> None:
     torch.manual_seed(seed)
 
 
-def rl_config_from_args(args: argparse.Namespace) -> StackConfig:
+def rl_config_from_args(
+    args: argparse.Namespace,
+    env_state_dim: int,
+) -> StackConfig:
     return StackConfig(
         randomize=args.randomize,
+        randomize_yaw=args.randomize_yaw and env_state_dim > 16,
+        include_yaw=env_state_dim > 16,
         reward_time=args.reward_time,
         reward_jerk=args.reward_jerk,
         reward_joint_jerk=args.reward_joint_jerk,
@@ -165,6 +169,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--success-bonus", type=float, default=10.0)
 
     parser.add_argument("--randomize", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--randomize-yaw",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
     parser.add_argument("--eval-episodes", type=int, default=16)
     parser.add_argument("--eval-every", type=int, default=4)
     return parser.parse_args()
@@ -196,11 +205,13 @@ def main() -> None:
         f"dataset: episodes={data.episode_count} frames={data.frame_count} "
         f"chunks={data.sample_count} fps={data.fps} image={data.image_size}"
     )
+    env_state_dim = int(data.env_states.shape[1])
 
     policy_config = build_stack_act_config(
         device=device,
         image_size=args.image_size,
         use_env_state=args.use_env_state,
+        env_state_dim=env_state_dim,
         use_vae=args.use_vae,
         learning_rate=args.bc_lr,
     )
@@ -244,7 +255,10 @@ def main() -> None:
             raise ValueError("--progress-epochs 0 requires a checkpoint with progress_head")
         from src.lerobot_stack_act import WristProgressHead
 
-        progress_head = WristProgressHead(use_env_state=args.use_env_state).to(device)
+        progress_head = WristProgressHead(
+            use_env_state=args.use_env_state,
+            env_state_dim=env_state_dim,
+        ).to(device)
         progress_head.load_state_dict(init_checkpoint["progress_head"])
         progress_head.eval()
         progress_history = []
@@ -252,7 +266,7 @@ def main() -> None:
     print(f"progress head dataset MAE={progress_dataset_mae:.5f}")
 
     reference_mean = make_reference_mean(policy, device=device)
-    eval_cfg = rl_config_from_args(args)
+    eval_cfg = rl_config_from_args(args, env_state_dim=env_state_dim)
 
     print("evaluating deterministic ACT baseline...")
     baseline = evaluate_policy(
@@ -277,10 +291,11 @@ def main() -> None:
             "image_size": args.image_size,
             "use_env_state": args.use_env_state,
             "use_vae": args.use_vae,
+            "env_state_dim": env_state_dim,
+            "include_yaw": env_state_dim > 16,
             "chunk_size": CHUNK,
             "exec_horizon": EXEC,
             "robot_state_dim": ROBOT_STATE_DIM,
-            "env_state_dim": ENV_STATE_DIM,
             "action_dim": ACTION_DIM,
             "normalization": {
                 "state_finger_scale": 25.0,

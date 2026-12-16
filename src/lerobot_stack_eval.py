@@ -19,7 +19,6 @@ from .franka_stack_env import (
     load_stack_model,
 )
 from .lerobot_stack_act import (
-    ENV_STATE_DIM,
     EXEC,
     IMAGE_KEY,
     PROGRESS_KEY,
@@ -87,9 +86,9 @@ def evaluate_policy(
                 image = torch.from_numpy(rgb.transpose(2, 0, 1)).float().unsqueeze(0) / 255.0
                 raw_obs = {
                     OBS_STATE: torch.from_numpy(obs[:ROBOT_STATE_DIM]).float().unsqueeze(0),
-                    OBS_ENV_STATE: torch.from_numpy(
-                        obs[ROBOT_STATE_DIM : ROBOT_STATE_DIM + ENV_STATE_DIM]
-                    ).float().unsqueeze(0),
+                    OBS_ENV_STATE: torch.from_numpy(obs[ROBOT_STATE_DIM:])
+                    .float()
+                    .unsqueeze(0),
                     IMAGE_KEY: image,
                     PROGRESS_KEY: torch.tensor([[env.progress()]], dtype=torch.float32),
                 }
@@ -183,11 +182,13 @@ def load_stack_checkpoint(
     image_size = int(checkpoint_config.get("image_size", 64))
     use_env_state = bool(checkpoint_config.get("use_env_state", True))
     use_vae = bool(checkpoint_config.get("use_vae", True))
+    env_state_dim = int(checkpoint_config.get("env_state_dim", 16))
 
     policy_config = build_stack_act_config(
         device=str(device),
         image_size=image_size,
         use_env_state=use_env_state,
+        env_state_dim=env_state_dim,
         use_vae=use_vae,
     )
     policy = ACTPolicy(policy_config).to(device)
@@ -195,7 +196,10 @@ def load_stack_checkpoint(
     policy.eval()
     reference_mean = make_reference_mean(policy, device=device)
 
-    progress_head = WristProgressHead(use_env_state=use_env_state).to(device)
+    progress_head = WristProgressHead(
+        use_env_state=use_env_state,
+        env_state_dim=env_state_dim,
+    ).to(device)
     if "progress_head" in checkpoint:
         progress_head.load_state_dict(checkpoint["progress_head"])
     progress_head.eval()
@@ -240,6 +244,8 @@ def load_stack_checkpoint(
         "progress_head": progress_head,
         "actor": actor,
         "image_size": image_size,
+        "env_state_dim": env_state_dim,
+        "include_yaw": env_state_dim > 16,
         "use_env_state": use_env_state,
         "algorithm": algorithm,
         "num_advantage_classes": num_advantage_classes,

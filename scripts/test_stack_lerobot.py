@@ -60,11 +60,11 @@ def test_wrist_camera_is_deterministic() -> tuple[np.ndarray, np.ndarray, np.nda
     generate_stack_demos(
         n_episodes=1,
         seed=0,
-        config=StackConfig(randomize=True),
+        config=StackConfig(randomize=True, randomize_yaw=True, include_yaw=True),
         frame_callback=capture,
     )
     assert len(obs) > 180
-    assert np.stack(obs).shape[1] == 24
+    assert np.stack(obs).shape[1] == 27
     assert np.stack(actions).shape[1:] == (8,)
     assert {0.0, 0.3, 0.6, 1.0}.issubset(set(round(p, 1) for p in progress))
     joint_steps = np.linalg.norm(np.diff(np.stack(actions)[:, :7], axis=0), axis=1)
@@ -81,8 +81,13 @@ def test_wrist_camera_is_deterministic() -> tuple[np.ndarray, np.ndarray, np.nda
     assert np.array_equal(frames[0], frames[1])
     assert float(frames[0].std()) > 5.0
 
-    env = FrankaStackEnv(StackConfig(randomize=True), seed=7, model=model)
+    env = FrankaStackEnv(
+        StackConfig(randomize=True, randomize_yaw=True, include_yaw=True),
+        seed=7,
+        model=model,
+    )
     env.reset(seed=7)
+    assert any(abs(env.block_yaw(name)) > 1e-4 for name in ("green_box", "red_box", "blue_box"))
     snapshot = env.snapshot()
     action = np.zeros(8, dtype=np.float32)
     action[7] = 0.04
@@ -99,7 +104,7 @@ def test_lerobot_roundtrip(image: np.ndarray, obs: np.ndarray, actions: np.ndarr
     root = parent / "dataset"
     features = {
         OBS_STATE: {"dtype": "float32", "shape": (8,), "names": None},
-        OBS_ENV_STATE: {"dtype": "float32", "shape": (16,), "names": None},
+        OBS_ENV_STATE: {"dtype": "float32", "shape": (19,), "names": None},
         IMAGE_KEY: {
             "dtype": "video",
             "shape": (64, 64, 3),
@@ -120,7 +125,7 @@ def test_lerobot_roundtrip(image: np.ndarray, obs: np.ndarray, actions: np.ndarr
         ds.add_frame(
             {
                 OBS_STATE: torch.from_numpy(obs[i % len(obs), :8]).float(),
-                OBS_ENV_STATE: torch.from_numpy(obs[i % len(obs), 8:24]).float(),
+                OBS_ENV_STATE: torch.from_numpy(obs[i % len(obs), 8:27]).float(),
                 IMAGE_KEY: image,
                 PROGRESS_KEY: torch.tensor([i / 7.0], dtype=torch.float32),
                 "action": torch.from_numpy(actions[i % len(actions)]).float(),
@@ -176,7 +181,7 @@ def test_act_rl_actor_smoke() -> None:
     )
     raw_obs = {
         OBS_STATE: torch.zeros(2, 8),
-        OBS_ENV_STATE: torch.zeros(2, 16),
+        OBS_ENV_STATE: torch.zeros(2, 19),
         IMAGE_KEY: torch.rand(2, 3, 64, 64),
     }
     batch = raw_obs_to_policy_batch(raw_obs, device="cpu")
@@ -210,7 +215,7 @@ def test_advantage_conditioning_and_recap_grpo(dataset_root: Path) -> None:
     ).eval()
     raw_obs = {
         OBS_STATE: torch.zeros(2, 8),
-        OBS_ENV_STATE: torch.zeros(2, 16),
+        OBS_ENV_STATE: torch.zeros(2, 19),
         IMAGE_KEY: torch.rand(2, 3, 64, 64),
     }
     batch = raw_obs_to_policy_batch(raw_obs, device="cpu")
@@ -236,7 +241,7 @@ def test_advantage_conditioning_and_recap_grpo(dataset_root: Path) -> None:
     data = load_stack_dataset(dataset_root, "local/actrl_unit_test", image_size=64)
     env = FrankaStackWristVectorEnv(
         n_envs=1,
-        config=StackConfig(randomize=True),
+        config=StackConfig(randomize=True, randomize_yaw=True, include_yaw=True),
         seed=19,
         image_size=64,
     )

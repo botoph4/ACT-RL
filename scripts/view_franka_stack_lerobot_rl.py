@@ -43,7 +43,6 @@ from src.franka_stack_env import (
     load_stack_model,
 )
 from src.lerobot_stack_act import (
-    ENV_STATE_DIM,
     EXEC,
     IMAGE_KEY,
     PROGRESS_KEY,
@@ -137,7 +136,11 @@ def main() -> None:
         mean_fn = conditioned_mean
 
     model = load_stack_model()
-    cfg = StackConfig(randomize=True)
+    cfg = StackConfig(
+        randomize=True,
+        randomize_yaw=bundle["include_yaw"],
+        include_yaw=bundle["include_yaw"],
+    )
     window = "Franka stack ACT-RL (q/Esc quit)"
     if not args.headless:
         try:
@@ -183,9 +186,7 @@ def main() -> None:
                             .float()
                             .unsqueeze(0),
                             OBS_ENV_STATE: torch.from_numpy(
-                                obs[
-                                    ROBOT_STATE_DIM : ROBOT_STATE_DIM + ENV_STATE_DIM
-                                ]
+                                obs[ROBOT_STATE_DIM:]
                             )
                             .float()
                             .unsqueeze(0),

@@ -18,8 +18,10 @@ from .franka_stack_env import (
 )
 from .lerobot_stack_act import (
     ACTION_DIM,
+    ENV_STATE_DIM,
     IMAGE_KEY,
     PROGRESS_KEY,
+    ROBOT_STATE_DIM,
     STATE_SCALE,
     raw_obs_to_policy_batch,
     unscale_actions,
@@ -43,8 +45,8 @@ class FrankaStackWristVectorEnv(FrankaStackVectorEnv):
             rgb = renderer.render(env.data)
             images.append(np.asarray(rgb, dtype=np.uint8).transpose(2, 0, 1).copy())
         return {
-            OBS_STATE: obs[:, :8].astype(np.float32, copy=True),
-            OBS_ENV_STATE: obs[:, 8:24].astype(np.float32, copy=True),
+            OBS_STATE: obs[:, :ROBOT_STATE_DIM].astype(np.float32, copy=True),
+            OBS_ENV_STATE: obs[:, ROBOT_STATE_DIM:].astype(np.float32, copy=True),
             IMAGE_KEY: np.stack(images, axis=0).astype(np.uint8),
             PROGRESS_KEY: np.asarray([[env.progress()] for env in self.envs], dtype=np.float32),
         }
@@ -78,7 +80,11 @@ def critic_features(raw_obs: dict[str, torch.Tensor]) -> torch.Tensor:
 class StackCritic(nn.Module):
     """Privileged vector critic used only during RL training."""
 
-    def __init__(self, input_dim: int = 8 + 16 + 1, hidden: int = 128):
+    def __init__(
+        self,
+        input_dim: int = ROBOT_STATE_DIM + ENV_STATE_DIM + 1,
+        hidden: int = 128,
+    ):
         super().__init__()
         self.net = nn.Sequential(
             nn.Linear(input_dim, hidden),
@@ -112,11 +118,15 @@ class StackPPOTrainer:
         actor_lr: float = 1e-5,
         critic_lr: float = 3e-4,
         value_coef: float = 0.5,
+        env_state_dim: int | None = None,
     ):
         self.device = torch.device(device)
         self.actor = actor.to(self.device)
         self.env = env
         self.ref_mean_fn = ref_mean_fn
+        if env_state_dim is None:
+            env_state_dim = int(env.observe().shape[1] - ROBOT_STATE_DIM)
+        self.env_state_dim = int(env_state_dim)
         self.c = int(chunk_steps)
         self.horizon = int(horizon)
         self.gamma = float(gamma)
@@ -126,7 +136,9 @@ class StackPPOTrainer:
         self.behavior_loss_weight = float(behavior_loss_weight)
         self.value_coef = float(value_coef)
 
-        self.critic = StackCritic().to(self.device)
+        self.critic = StackCritic(
+            input_dim=ROBOT_STATE_DIM + self.env_state_dim + 1
+        ).to(self.device)
         self.optimizer = torch.optim.Adam(
             [
                 {"params": self.actor.parameters(), "lr": actor_lr},

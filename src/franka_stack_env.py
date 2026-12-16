@@ -9,6 +9,7 @@ the LeRobot dataset and ACT-RL pipeline.
 from __future__ import annotations
 
 import copy
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -50,6 +51,12 @@ class StackConfig:
     slots: tuple[tuple[float, float], ...] = ((0.36, 0.13), (0.36, 0.01), (0.48, 0.13))
     slot_jitter: float = 0.003
     randomize: bool = False
+    # Optional rz/yaw randomization.  New datasets enable this; keeping it
+    # false preserves the original fixed-orientation layout for old scripts.
+    randomize_yaw: bool = False
+    yaw_range: tuple[float, float] = (-math.pi, math.pi)
+    # When False, observation.environment_state keeps the legacy 16-D schema.
+    include_yaw: bool = True
     stack_xy: tuple[float, float] = (0.42, 0.07)
     stack_xy_tol: float = 0.04
     stack_persist_steps: int = 20
@@ -66,8 +73,8 @@ class StackConfig:
     success_bonus: float = 10.0
 
 
-def obs_dim() -> int:
-    return 7 + 1 + 3 + 3 * 3 + 3 + 1
+def obs_dim(include_yaw: bool = True) -> int:
+    return 7 + 1 + 3 + 3 * 3 + 3 + 1 + (3 if include_yaw else 0)
 
 
 def action_dim() -> int:
@@ -180,10 +187,17 @@ class FrankaStackEnv:
             y = float(sy + jy)
             positions.append((x, y))
         for name, (x, y) in zip(CUBE_NAMES, positions):
-            qadr = self._cube_qposadr[name]
-            self.data.qpos[qadr : qadr + 7] = np.array(
-                [x, y, self.cfg.block_half[2], 1.0, 0.0, 0.0, 0.0]
+            if self.cfg.randomize_yaw and self.cfg.include_yaw:
+                yaw = float(self.rng.uniform(*self.cfg.yaw_range))
+            else:
+                yaw = 0.0
+            quat = np.array(
+                [math.cos(0.5 * yaw), 0.0, 0.0, math.sin(0.5 * yaw)],
+                dtype=np.float64,
             )
+            qadr = self._cube_qposadr[name]
+            self.data.qpos[qadr : qadr + 3] = [x, y, self.cfg.block_half[2]]
+            self.data.qpos[qadr + 3 : qadr + 7] = quat
         self.data.qvel[:] = 0.0
         self.data.ctrl[:] = self.home_ctrl
         self._grasped_name = None
@@ -264,18 +278,29 @@ class FrankaStackEnv:
     def finger_open(self) -> float:
         return float((self.data.qpos[7] + self.data.qpos[8]) / 2.0)
 
+    def block_yaw(self, name: str) -> float:
+        """Current yaw (radians) of a block around world z."""
+        rot = self.data.xmat[self._cube_body_id[name]].reshape(3, 3)
+        return float(np.arctan2(rot[1, 0], rot[0, 0]))
+
     def observe(self) -> np.ndarray:
         grasped_flag = 0.0 if self._grasped_name is None else 1.0
-        return np.concatenate(
-            [
-                self.data.qpos[0:7],
-                np.array([self.finger_open()], dtype=np.float32),
-                self.gripper_pos(),
-                *[self.cube_pos(n) for n in CUBE_NAMES],
-                np.array([*self.cfg.stack_xy, 0.06], dtype=np.float32),
-                np.array([grasped_flag], dtype=np.float32),
-            ]
-        ).astype(np.float32)
+        values = [
+            self.data.qpos[0:7],
+            np.array([self.finger_open()], dtype=np.float32),
+            self.gripper_pos(),
+            *[self.cube_pos(n) for n in CUBE_NAMES],
+            np.array([*self.cfg.stack_xy, 0.06], dtype=np.float32),
+            np.array([grasped_flag], dtype=np.float32),
+        ]
+        if self.cfg.include_yaw:
+            values.append(
+                np.array(
+                    [self.block_yaw(n) for n in CUBE_NAMES],
+                    dtype=np.float32,
+                )
+            )
+        return np.concatenate(values).astype(np.float32)
 
     def pad_contacts(self, name: str) -> tuple[bool, bool]:
         cube = self._cube_geom_id[name]
@@ -409,14 +434,25 @@ class FrankaStackEnv:
                     sp = self.gripper_pos()
                     sm = self.data.site_xmat[self._gripper_site_id].reshape(3, 3)
                     cup_len = self.cfg.block_half[2] + 0.02
-                    # Hang the block straight down in the world (upright),
-                    # independent of any residual gripper tilt.
+                    # Hang the block straight down in the world (upright) while
+                    # preserving its randomized yaw around z.
                     bp = sp - np.array([0.0, 0.0, cup_len])
+                    yaw = self.block_yaw(best)
+                    block_rot = np.array(
+                        [
+                            [math.cos(yaw), -math.sin(yaw), 0.0],
+                            [math.sin(yaw), math.cos(yaw), 0.0],
+                            [0.0, 0.0, 1.0],
+                        ],
+                        dtype=np.float64,
+                    )
+                    quat = np.empty(4)
+                    mujoco.mju_mat2Quat(quat, block_rot.ravel())
                     qadr = self._cube_qposadr[best]
                     self.data.qpos[qadr : qadr + 3] = bp
-                    self.data.qpos[qadr + 3 : qadr + 7] = [1.0, 0.0, 0.0, 0.0]
+                    self.data.qpos[qadr + 3 : qadr + 7] = quat
                     self._grasp_rel_pos = sm.T @ (bp - sp)
-                    self._grasp_rel_mat = sm.T @ np.eye(3)
+                    self._grasp_rel_mat = sm.T @ block_rot
         else:
             self._grasped_name = None
 
@@ -541,7 +577,7 @@ class FrankaStackVectorEnv:
 
     def step(self, actions: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
         actions = np.asarray(actions, dtype=np.float32)
-        obs = np.empty((self.n, obs_dim()), dtype=np.float32)
+        obs = np.empty((self.n, obs_dim(self.cfg.include_yaw)), dtype=np.float32)
         reward = np.zeros(self.n, dtype=np.float32)
         jerk = np.zeros(self.n, dtype=np.float32)
         cmd_vel = np.zeros(self.n, dtype=np.float32)

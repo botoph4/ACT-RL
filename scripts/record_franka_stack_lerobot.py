@@ -30,6 +30,7 @@ os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import argparse
 import json
+import math
 import shutil
 import sys
 import time
@@ -53,6 +54,7 @@ from src.franka_stack_env import (
     WristCameraRenderer,
     load_stack_model,
 )
+from src.lerobot_stack_act import ENV_STATE_DIM, ROBOT_STATE_DIM
 
 
 TASK = "Stack the green, red, and blue 4 cm blocks: green bottom, red middle, blue top."
@@ -73,11 +75,12 @@ def build_features(image_size: int) -> dict:
         },
         ENV_STATE_KEY: {
             "dtype": "float32",
-            "shape": (16,),
+            "shape": (ENV_STATE_DIM,),
             "names": (
                 ["gripper_x", "gripper_y", "gripper_z"]
                 + [f"{name}_{axis}" for name in CUBE_NAMES for axis in ("x", "y", "z")]
                 + ["stack_x", "stack_y", "stack_z", "grasped"]
+                + [f"{name}_yaw" for name in CUBE_NAMES]
             ),
         },
         IMAGE_KEY: {
@@ -144,6 +147,14 @@ def parse_args() -> argparse.Namespace:
         default=True,
         help="shuffle block slots and add jitter for every full-task episode",
     )
+    parser.add_argument(
+        "--randomize-yaw",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="sample each block's yaw uniformly around world z every episode",
+    )
+    parser.add_argument("--yaw-min", type=float, default=-math.pi)
+    parser.add_argument("--yaw-max", type=float, default=math.pi)
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument(
         "--keep-failed",
@@ -163,7 +174,12 @@ def main() -> None:
     prepare_output(output, args.overwrite)
     output.parent.mkdir(parents=True, exist_ok=True)
 
-    cfg = StackConfig(randomize=args.randomize)
+    cfg = StackConfig(
+        randomize=args.randomize,
+        randomize_yaw=args.randomize_yaw,
+        include_yaw=True,
+        yaw_range=(args.yaw_min, args.yaw_max),
+    )
     model = load_stack_model()
     fps = control_fps(cfg, model)
 
@@ -199,8 +215,17 @@ def main() -> None:
 
         dataset.add_frame(
             {
-                STATE_KEY: torch.from_numpy(np.asarray(obs[0:8], dtype=np.float32)),
-                ENV_STATE_KEY: torch.from_numpy(np.asarray(obs[8:24], dtype=np.float32)),
+                STATE_KEY: torch.from_numpy(
+                    np.asarray(obs[:ROBOT_STATE_DIM], dtype=np.float32)
+                ),
+                ENV_STATE_KEY: torch.from_numpy(
+                    np.asarray(
+                        obs[
+                            ROBOT_STATE_DIM : ROBOT_STATE_DIM + ENV_STATE_DIM
+                        ],
+                        dtype=np.float32,
+                    )
+                ),
                 IMAGE_KEY: rgb,
                 PROGRESS_KEY: torch.tensor([progress], dtype=torch.float32),
                 ACTION_KEY: torch.from_numpy(np.asarray(action, dtype=np.float32)),
@@ -266,6 +291,9 @@ def main() -> None:
         "image_size": args.image_size,
         "camera": "wrist",
         "randomize": args.randomize,
+        "randomize_yaw": args.randomize_yaw,
+        "yaw_range_rad": [args.yaw_min, args.yaw_max],
+        "env_state_dim": ENV_STATE_DIM,
         "seed": args.seed,
         "episodes_requested": args.episodes,
         "episodes_recorded": int(loaded.meta.total_episodes),

@@ -27,7 +27,6 @@ from lerobot.utils.constants import OBS_ENV_STATE, OBS_STATE
 from .lerobot_stack_act import (
     ACTION_DIM,
     ACTION_SCALE,
-    ENV_STATE_DIM,
     IMAGE_KEY,
     PROGRESS_KEY,
     ROBOT_STATE_DIM,
@@ -70,9 +69,7 @@ def _vector_obs(
             obs[:, :ROBOT_STATE_DIM].astype(np.float32, copy=True)
         ).to(device),
         OBS_ENV_STATE: torch.from_numpy(
-            obs[:, ROBOT_STATE_DIM : ROBOT_STATE_DIM + ENV_STATE_DIM].astype(
-                np.float32, copy=True
-            )
+            obs[:, ROBOT_STATE_DIM:].astype(np.float32, copy=True)
         ).to(device),
         PROGRESS_KEY: torch.tensor(
             [[env.envs[i].progress()] for i in range(env.n)],
@@ -208,6 +205,7 @@ class StackRecapGRPOTrainer:
         replay_capacity: int = 16_000,
         critic_hidden: int = 128,
         seed: int = 0,
+        env_state_dim: int | None = None,
     ):
         if getattr(actor, "num_advantage_classes", 0) < 3:
             raise ValueError(
@@ -221,13 +219,19 @@ class StackRecapGRPOTrainer:
         self.actor.eval()
         self.env = env
         self.ref_mean_fn = ref_mean_fn
+        if env_state_dim is None:
+            env_state_dim = int(env.observe().shape[1] - ROBOT_STATE_DIM)
+        self.env_state_dim = int(env_state_dim)
         self.c = int(chunk_steps)
         self.horizon = int(horizon)
         self.gamma = float(gamma)
         self.lam = float(gae_lambda)
         self.clip_eps = float(clip_eps)
         self.behavior_loss_weight = float(behavior_loss_weight)
-        self.critic = StackCritic(hidden=critic_hidden).to(self.device)
+        self.critic = StackCritic(
+            input_dim=ROBOT_STATE_DIM + self.env_state_dim + 1,
+            hidden=critic_hidden,
+        ).to(self.device)
         self.actor_opt = torch.optim.Adam(self.actor.parameters(), lr=actor_lr)
         self.value_opt = torch.optim.Adam(self.critic.parameters(), lr=value_lr)
         self.replay = StackChunkReplayBuffer(replay_capacity)

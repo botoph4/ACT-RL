@@ -21,6 +21,7 @@
 - [技术路线总结](docs/技术路线总结.md)
 - [新任务：Franka 三色方块堆叠](docs/task_stack_blocks.md)
 - [Franka 腕部相机 + LeRobot 0.7 数据 + ACT-RL](docs/stack_lerobot_act_rl.md)
+- [300-episode yaw 随机化与多方法基准](docs/stack_300_benchmark.md)
 
 ## 运行
 
@@ -77,19 +78,27 @@ uv run --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
 uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
   python scripts/record_franka_stack_lerobot.py \
-  --episodes 20 --image-size 128 --randomize \
-  --output results/franka/stack_lerobot/dataset --overwrite
+  --episodes 300 --image-size 128 --randomize --randomize-yaw \
+  --output results/franka/stack_lerobot_300/dataset
 
-# 2. BC + RECAP+GRPO 训练（--rl-algorithm ppo 可切换 PPO）
+# 2. 训练 BC
 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
 uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
-  python scripts/run_franka_stack_lerobot_rl.py
+  python scripts/run_franka_stack_lerobot_rl.py \
+  --dataset results/franka/stack_lerobot_300/dataset \
+  --output results/franka/stack_lerobot_300/bc \
+  --rl-iterations 0
 
-# 3. 查看世界视角 + 腕部相机推理
+# 3. 统一比较 PPO / RECAP / GRPO / RECAP+GRPO
+OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
+uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
+  python scripts/benchmark_franka_stack_lerobot.py
+
+# 4. 查看世界视角 + 腕部相机推理
 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
 uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
   python scripts/view_franka_stack_lerobot_rl.py \
-  --checkpoint results/franka/stack_lerobot/rl_recap_grpo/checkpoint.pt \
+  --checkpoint results/franka/stack_lerobot_300/benchmark/recap/checkpoint.pt \
   --policy act_rl_single_pass --episodes 3
 ```
 

@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import copy
 import math
-from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -38,7 +37,7 @@ IMAGE_KEY = "observation.images.wrist"
 PROGRESS_KEY = "observation.progress"
 
 ROBOT_STATE_DIM = 8  # 7 arm joints + finger opening
-ENV_STATE_DIM = 16  # gripper (3) + blocks (9) + stack target (3) + grasped (1)
+ENV_STATE_DIM = 19  # gripper (3) + blocks (9) + target (3) + grasped (1) + yaws (3)
 ACTION_DIM = 8
 CHUNK = 8
 EXEC = 6
@@ -59,6 +58,7 @@ def build_stack_act_config(
     device: str = "cpu",
     image_size: int = 64,
     use_env_state: bool = True,
+    env_state_dim: int = ENV_STATE_DIM,
     use_vae: bool = True,
     dim_model: int = 128,
     n_encoder_layers: int = 2,
@@ -71,7 +71,7 @@ def build_stack_act_config(
         IMAGE_KEY: PolicyFeature(FeatureType.VISUAL, (3, image_size, image_size)),
     }
     if use_env_state:
-        input_features[OBS_ENV_STATE] = PolicyFeature(FeatureType.ENV, (ENV_STATE_DIM,))
+        input_features[OBS_ENV_STATE] = PolicyFeature(FeatureType.ENV, (env_state_dim,))
     return ACTConfig(
         n_obs_steps=1,
         chunk_size=CHUNK,
@@ -196,23 +196,45 @@ def load_stack_dataset(
     if missing:
         raise ValueError(f"Dataset is missing required features: {missing}")
 
-    frames: dict[int, dict[str, list[torch.Tensor]]] = defaultdict(
-        lambda: {
+    ep_states, ep_envs, ep_images, ep_progress, ep_actions, lengths = [], [], [], [], [], []
+    current_episode: int | None = None
+    current: dict[str, list[torch.Tensor]] = {
+        "state": [],
+        "env": [],
+        "image": [],
+        "progress": [],
+        "action": [],
+    }
+
+    def flush_episode() -> None:
+        nonlocal current_episode, current
+        if current_episode is None or not current["state"]:
+            return
+        ep_states.append(torch.stack(current["state"]))
+        ep_envs.append(torch.stack(current["env"]))
+        ep_images.append(torch.stack(current["image"]))
+        ep_progress.append(torch.stack(current["progress"]))
+        ep_actions.append(torch.stack(current["action"]))
+        lengths.append(len(current["state"]))
+        current = {
             "state": [],
             "env": [],
             "image": [],
             "progress": [],
             "action": [],
         }
-    )
-    ordered_episodes: list[int] = []
+        current_episode = None
+
     for i in range(len(ds)):
         item = ds[i]
         episode = int(item["episode_index"].item())
         if episode_limit is not None and episode >= episode_limit:
             break
-        if episode not in frames:
-            ordered_episodes.append(episode)
+        if current_episode is None:
+            current_episode = episode
+        elif episode != current_episode:
+            flush_episode()
+            current_episode = episode
         img = item[IMAGE_KEY].detach().cpu().float()
         if tuple(img.shape[-2:]) != (image_size, image_size):
             img = F.interpolate(
@@ -223,24 +245,17 @@ def load_stack_dataset(
             ).squeeze(0)
         img_u8 = (img.clamp(0.0, 1.0) * 255.0).round().to(torch.uint8)
 
-        frames[episode]["state"].append(item[OBS_STATE].detach().cpu().float())
-        frames[episode]["env"].append(item[OBS_ENV_STATE].detach().cpu().float())
-        frames[episode]["image"].append(img_u8)
-        frames[episode]["progress"].append(item[PROGRESS_KEY].detach().cpu().float().reshape(1))
-        frames[episode]["action"].append(item[ACTION].detach().cpu().float())
+        current["state"].append(item[OBS_STATE].detach().cpu().float())
+        current["env"].append(item[OBS_ENV_STATE].detach().cpu().float())
+        current["image"].append(img_u8)
+        current["progress"].append(
+            item[PROGRESS_KEY].detach().cpu().float().reshape(1)
+        )
+        current["action"].append(item[ACTION].detach().cpu().float())
 
-    if not ordered_episodes:
+    flush_episode()
+    if not lengths:
         raise ValueError(f"No frames found in dataset {root}")
-
-    ep_states, ep_envs, ep_images, ep_progress, ep_actions, lengths = [], [], [], [], [], []
-    for episode in ordered_episodes:
-        entry = frames[episode]
-        ep_states.append(torch.stack(entry["state"]))
-        ep_envs.append(torch.stack(entry["env"]))
-        ep_images.append(torch.stack(entry["image"]))
-        ep_progress.append(torch.stack(entry["progress"]))
-        ep_actions.append(torch.stack(entry["action"]))
-        lengths.append(len(entry["state"]))
 
     states = torch.cat(ep_states)
     env_states = torch.cat(ep_envs)
@@ -270,7 +285,7 @@ def load_stack_dataset(
         episode_lengths=lengths,
         fps=int(ds.meta.fps),
         image_size=int(image_size),
-        episode_count=len(ordered_episodes),
+        episode_count=len(lengths),
     )
 
 
@@ -573,7 +588,12 @@ class LeRobotWristChunkActor(nn.Module):
 class WristProgressHead(nn.Module):
     """Supervised 0-1 completion head using joints, camera, and optional env state."""
 
-    def __init__(self, use_env_state: bool = True, hidden: int = 64):
+    def __init__(
+        self,
+        use_env_state: bool = True,
+        hidden: int = 64,
+        env_state_dim: int = ENV_STATE_DIM,
+    ):
         super().__init__()
         self.use_env_state = use_env_state
         self.register_buffer("state_scale", STATE_SCALE.view(1, -1))
@@ -592,7 +612,7 @@ class WristProgressHead(nn.Module):
             nn.AdaptiveAvgPool2d(2),
             nn.Flatten(),
         )
-        feature_dim = ROBOT_STATE_DIM + (ENV_STATE_DIM if use_env_state else 0) + 32 * 4
+        feature_dim = ROBOT_STATE_DIM + (env_state_dim if use_env_state else 0) + 32 * 4
         self.net = nn.Sequential(
             nn.Linear(feature_dim, hidden),
             nn.ReLU(),
@@ -625,7 +645,10 @@ def train_progress_head(
     batch_size: int = 128,
     learning_rate: float = 1e-3,
 ) -> tuple[WristProgressHead, list[float]]:
-    head = WristProgressHead(use_env_state=use_env_state).to(device)
+    head = WristProgressHead(
+        use_env_state=use_env_state,
+        env_state_dim=int(data.env_states.shape[1]),
+    ).to(device)
     optimizer = torch.optim.Adam(head.parameters(), lr=learning_rate)
     n = data.frame_count
     history: list[float] = []

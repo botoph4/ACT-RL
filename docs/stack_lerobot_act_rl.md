@@ -1,5 +1,9 @@
 # Franka 三色方块：腕部相机、LeRobot 0.7 数据与 ACT-RL
 
+300 条 yaw 随机化数据及 PPO / RECAP / GRPO / RECAP+GRPO 的统一基准见
+[`stack_300_benchmark.md`](stack_300_benchmark.md)。本页其余“当前结果”保留旧 20 条无 yaw
+随机化数据的对比，用于说明基线管线；不要与 300 条实验结果混用。
+
 本页对应当前三色方块堆叠实验：不做课程学习，每局都执行完整的
 `绿 → 红 → 蓝` 全流程；采集关节角与腕部相机画面，按 LeRobot 0.7 数据集格式保存，
 然后训练图像条件 ACT，并进行 RECAP+GRPO（默认）或 PPO 后处理。
@@ -52,13 +56,14 @@ MuJoCo 的离屏 `Renderer` 在跨 episode 复用时可能保留内部场景状�
 | 字段 | 形状 | 含义 |
 | --- | --- | --- |
 | `observation.state` | `(8,)` | 7 个机器人关节角 + 夹指当前开度 |
-| `observation.environment_state` | `(16,)` | 夹爪 xyz (3) + 三块方块 xyz (9) + 堆叠目标 xyz (3) + 抓取标志 (1) |
+| `observation.environment_state` | `(19,)` | 夹爪 xyz (3) + 三方块 xyz (9) + 目标 xyz (3) + 抓取标志 (1) + 三方块 yaw (3) |
 | `observation.images.wrist` | 视频 `(128,128,3)` | 夹爪末端腕部相机 RGB |
 | `observation.progress` | `(1,)` | 完成度标签：0 / 0.3 / 0.6 / 1.0 |
 | `action` | `(8,)` | 7 关节目标 + 夹爪命令（0=夹取，0.04=释放） |
 | `task` | 字符串 | 三色堆叠任务描述 |
 
-当前正式数据集位于 `results/franka/stack_lerobot/dataset/`：
+旧版 20 条数据集位于 `results/franka/stack_lerobot/dataset/`；当前 300 条 yaw 随机化数据集位于
+`results/franka/stack_lerobot_300/dataset/`：
 
 - 20 个全流程成功 episode；
 - 4,627 帧，40 Hz；
@@ -72,8 +77,8 @@ cd /Users/xingchenli/Documents/dev/ACT-RL
 UV_OFFLINE=1 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
 uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
   python scripts/record_franka_stack_lerobot.py \
-  --episodes 20 --seed 0 --image-size 128 --randomize \
-  --output results/franka/stack_lerobot/dataset --overwrite
+  --episodes 300 --seed 0 --image-size 128 --randomize --randomize-yaw \
+  --output results/franka/stack_lerobot_300/dataset
 ```
 
 ## 4. ACT 与 RL 后训练
@@ -126,7 +131,8 @@ BC 闭环 rollout 上的平均 MAE 约为 0.038，RECAP+GRPO 后约为 0.027。
 
 1. Actor 在 ACT encoder 的 latent 条件 token 上增加 3 类优势嵌入：
    负优势（0）、中性优势（1）、正优势（2）；嵌入零初始化，因此训练起点与 BC 一致；
-2. LeRobot 数据集的 4,527 个有效动作 chunk 作为“中性优势”示教样本写入 replay，
+2. LeRobot 数据集的有效动作 chunk 作为“中性优势”示教样本写入 replay（基准使用 8,000 条
+   分层抽样样本），
    用于保持基础行为；
 3. 普通 rollout 用中性优势类采样，经过训练期的特权 `StackCritic` 和 GAE 得到连续优势，
    再用 `classify_advantages` 划分负/中性/正类并写入图像感知 replay；
