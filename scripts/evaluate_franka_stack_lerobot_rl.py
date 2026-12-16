@@ -93,6 +93,7 @@ def main() -> None:
         randomize_yaw=args.randomize_yaw and bundle["include_yaw"],
         include_yaw=bundle["include_yaw"],
         require_grasp_alignment=bundle["include_yaw"],
+        grasp_mode=bundle["grasp_mode"],
     )
     for policy_name in policies:
         if policy_name == "act":
@@ -131,6 +132,7 @@ def main() -> None:
         "randomize": args.randomize,
         "randomize_yaw": args.randomize_yaw and bundle["include_yaw"],
         "env_state_dim": bundle["env_state_dim"],
+        "grasp_mode": bundle["grasp_mode"],
         "image_size": bundle["image_size"],
         "results": results,
     }

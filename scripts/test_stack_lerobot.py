@@ -53,6 +53,7 @@ def test_wrist_camera_is_deterministic() -> tuple[np.ndarray, np.ndarray, np.nda
     assert WRIST_CAMERA_NAME is not None
     obs, actions, progress = [], [], []
     grasp_errors: list[float] = []
+    grasp_modes: set[str] = set()
     previous_gripper = 0.04
 
     def record_step(env, action) -> None:
@@ -63,6 +64,7 @@ def test_wrist_camera_is_deterministic() -> tuple[np.ndarray, np.ndarray, np.nda
         previous_gripper = float(action[7])
 
     def capture(env, observation, action, value, episode, step):
+        grasp_modes.add(env.cfg.grasp_mode)
         obs.append(observation.copy())
         actions.append(action.copy())
         progress.append(float(value))
@@ -75,6 +77,7 @@ def test_wrist_camera_is_deterministic() -> tuple[np.ndarray, np.ndarray, np.nda
         step_callback=record_step,
     )
     assert len(obs) > 180
+    assert grasp_modes == {"contact"}
     assert len(grasp_errors) == 3
     assert max(grasp_errors) < np.deg2rad(10.0)
     assert np.stack(obs).shape[1] == 27
@@ -120,6 +123,7 @@ def test_grasp_alignment_is_enforced() -> None:
         include_yaw=True,
         require_grasp_alignment=True,
         grasp_alignment_tol=np.deg2rad(10.0),
+        grasp_mode="kinematic",
     )
     env = FrankaStackEnv(cfg, seed=7, model=model)
     env.reset(seed=7)

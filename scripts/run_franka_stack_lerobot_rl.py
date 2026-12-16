@@ -78,6 +78,7 @@ def rl_config_from_args(
         randomize_yaw=args.randomize_yaw and env_state_dim > 16,
         include_yaw=env_state_dim > 16,
         require_grasp_alignment=env_state_dim > 16,
+        grasp_mode=args.grasp_mode,
         reward_time=args.reward_time,
         reward_jerk=args.reward_jerk,
         reward_joint_jerk=args.reward_joint_jerk,
@@ -143,7 +144,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--rl-iterations", type=int, default=18)
     parser.add_argument("--n-envs", type=int, default=8)
-    parser.add_argument("--horizon", type=int, default=40)
+    parser.add_argument(
+        "--horizon",
+        type=int,
+        default=None,
+        help="defaults to 160 chunks for contact mode and 40 for kinematic",
+    )
     parser.add_argument("--ppo-epochs", type=int, default=2)
     parser.add_argument("--critic-epochs", type=int, default=12)
     parser.add_argument("--critic-batch", type=int, default=64)
@@ -177,6 +183,11 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument("--randomize", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument(
+        "--grasp-mode",
+        choices=["contact", "kinematic"],
+        default="contact",
+    )
+    parser.add_argument(
         "--randomize-yaw",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -188,6 +199,8 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    if args.horizon is None:
+        args.horizon = 160 if args.grasp_mode == "contact" else 40
     set_seed(args.seed)
     if args.device == "auto":
         device = "mps" if torch.backends.mps.is_available() else ("cuda" if torch.cuda.is_available() else "cpu")
@@ -301,6 +314,7 @@ def main() -> None:
             "use_vae": args.use_vae,
             "env_state_dim": env_state_dim,
             "include_yaw": env_state_dim > 16,
+            "grasp_mode": args.grasp_mode,
             "chunk_size": CHUNK,
             "exec_horizon": EXEC,
             "robot_state_dim": ROBOT_STATE_DIM,

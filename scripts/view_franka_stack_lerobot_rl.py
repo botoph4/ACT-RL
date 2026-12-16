@@ -184,6 +184,7 @@ def main() -> None:
         randomize_yaw=bundle["include_yaw"],
         include_yaw=bundle["include_yaw"],
         require_grasp_alignment=bundle["include_yaw"],
+        grasp_mode=bundle["grasp_mode"],
     )
     # Reuse one MjData so the passive viewer can read live simulator state
     # directly without cross-thread copies.

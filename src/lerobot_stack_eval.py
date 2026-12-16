@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from lerobot.policies.act.modeling_act import ACTPolicy
+from lerobot.policies.act.modeling_act import ACTPolicy, ACTTemporalEnsembler
 from lerobot.utils.constants import OBS_ENV_STATE, OBS_STATE
 
 from .franka_stack_env import (
@@ -19,6 +19,7 @@ from .franka_stack_env import (
     load_stack_model,
 )
 from .lerobot_stack_act import (
+    CHUNK,
     EXEC,
     IMAGE_KEY,
     PROGRESS_KEY,
@@ -42,12 +43,17 @@ def evaluate_policy(
     device: str,
     n_episodes: int,
     seed: int = 1000,
+    exec_steps: int | None = None,
+    temporal_ensemble_coeff: float | None = None,
 ) -> dict[str, float]:
     """Run deterministic chunked inference and collect task/smoothness metrics."""
     if n_episodes < 1:
         return {}
 
     model = load_stack_model()
+    n_exec = EXEC if exec_steps is None else int(exec_steps)
+    if n_exec < 1 or n_exec > EXEC:
+        raise ValueError(f"exec_steps must be in [1, {EXEC}], got {n_exec}")
     successes = 0
     steps_all: list[int] = []
     success_steps: list[int] = []
@@ -82,6 +88,15 @@ def evaluate_policy(
             qvel_sum = qacc_sum = max_qvel = 0.0
             progress_sum = 0.0
             progress_count = 0
+            ensembler = (
+                ACTTemporalEnsembler(
+                    float(temporal_ensemble_coeff),
+                    CHUNK,
+                )
+                if temporal_ensemble_coeff is not None
+                else None
+            )
+            n_steps_per_prediction = 1 if ensembler is not None else n_exec
             started = time.perf_counter()
 
             while not done and steps < config.max_steps:
@@ -96,15 +111,22 @@ def evaluate_policy(
                     PROGRESS_KEY: torch.tensor([[env.progress()]], dtype=torch.float32),
                 }
                 policy_batch = raw_obs_to_policy_batch(raw_obs, device=device)
-                chunk_scaled = mean_fn(policy_batch)[0, :EXEC]
-                chunk_raw = unscale_actions(chunk_scaled).cpu().numpy()
+                if ensembler is not None:
+                    predicted = mean_fn(policy_batch)
+                    action_scaled = ensembler.update(predicted)
+                    chunk_raw = (
+                        unscale_actions(action_scaled).cpu().numpy()
+                    )
+                else:
+                    chunk_scaled = mean_fn(policy_batch)[0, :n_exec]
+                    chunk_raw = unscale_actions(chunk_scaled).cpu().numpy()
 
                 head_obs = {key: value.to(device) for key, value in raw_obs.items()}
                 pred_progress = float(progress_head(head_obs).item())
                 progress_sum += abs(pred_progress - env.progress())
                 progress_count += 1
 
-                for k in range(EXEC):
+                for k in range(n_steps_per_prediction):
                     if done or steps >= config.max_steps:
                         break
                     obs, _, done, info = env.step(chunk_raw[k])
@@ -204,6 +226,7 @@ def load_stack_checkpoint(
     use_env_state = bool(checkpoint_config.get("use_env_state", True))
     use_vae = bool(checkpoint_config.get("use_vae", True))
     env_state_dim = int(checkpoint_config.get("env_state_dim", 16))
+    grasp_mode = str(checkpoint_config.get("grasp_mode", "kinematic"))
 
     policy_config = build_stack_act_config(
         device=str(device),
@@ -267,6 +290,7 @@ def load_stack_checkpoint(
         "image_size": image_size,
         "env_state_dim": env_state_dim,
         "include_yaw": env_state_dim > 16,
+        "grasp_mode": grasp_mode,
         "use_env_state": use_env_state,
         "algorithm": algorithm,
         "num_advantage_classes": num_advantage_classes,

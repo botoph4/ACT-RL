@@ -35,7 +35,13 @@ WRIST_CAMERA_FOVY = 75.0
 @dataclass
 class StackConfig:
     substeps: int = 5
-    max_steps: int = 600
+    max_steps: int = 1200
+    # "contact" uses real MuJoCo finger-pad contacts and friction.
+    # "kinematic" preserves the old forced-centre attachment for legacy runs.
+    grasp_mode: str = "contact"
+    grasp_confirm_steps: int = 2
+    contact_release_step: float = 0.004
+    contact_placement_clearance: float = 0.002
     # Half-extents of each 0.04 m block.  The grasp is a kinematic centre
     # attachment between the fingertips, so block stability does not depend on
     # finger-pad friction in this simulation.
@@ -66,7 +72,9 @@ class StackConfig:
     # with the supporting block, rather than merely contacting it off-axis.
     require_stack_alignment: bool = True
     stack_alignment_tol: float = math.radians(10.0)
-    stack_xy: tuple[float, float] = (0.42, 0.07)
+    # Kept clear of all three pickup slots so the 95 mm open gripper cannot
+    # brush an already placed tower while approaching the next block.
+    stack_xy: tuple[float, float] = (0.54, 0.02)
     stack_xy_tol: float = 0.04
     stack_persist_steps: int = 20
     # Task reward.  The defaults preserve the original scripted-task reward;
@@ -144,6 +152,11 @@ class FrankaStackEnv:
         model: mujoco.MjModel | None = None,
     ):
         self.cfg = config or StackConfig()
+        if self.cfg.grasp_mode not in {"contact", "kinematic"}:
+            raise ValueError(
+                f"Unknown grasp_mode {self.cfg.grasp_mode!r}; "
+                "expected 'contact' or 'kinematic'"
+            )
         self.model = model if model is not None else load_stack_model()
         self.data = mujoco.MjData(self.model)
         self.rng = np.random.default_rng(seed)
@@ -161,6 +174,7 @@ class FrankaStackEnv:
         self._grasped_name: str | None = None
         self._grasp_rel_pos: np.ndarray | None = None
         self._grasp_rel_mat: np.ndarray | None = None
+        self._contact_streak = {name: 0 for name in CUBE_NAMES}
         # Free-joint qpos address for every cube body, keyed by body name so
         # reset writes each sampled position to the correct body regardless of
         # the XML body ordering.
@@ -209,10 +223,12 @@ class FrankaStackEnv:
             self.data.qpos[qadr : qadr + 3] = [x, y, self.cfg.block_half[2]]
             self.data.qpos[qadr + 3 : qadr + 7] = quat
         self.data.qvel[:] = 0.0
+        self.data.qfrc_applied[:] = 0.0
         self.data.ctrl[:] = self.home_ctrl
         self._grasped_name = None
         self._grasp_rel_pos = None
         self._grasp_rel_mat = None
+        self._contact_streak = {name: 0 for name in CUBE_NAMES}
         self.t = 0
         self.last_action = self.home_ctrl.astype(np.float32).copy()
         self.last_info = {}
@@ -252,6 +268,9 @@ class FrankaStackEnv:
             "grasp_rel_mat": (
                 None if self._grasp_rel_mat is None else self._grasp_rel_mat.copy()
             ),
+            "contact_streak": {
+                name: int(value) for name, value in self._contact_streak.items()
+            },
         }
 
     def restore(self, state: dict[str, object]) -> None:
@@ -279,6 +298,10 @@ class FrankaStackEnv:
         rel_mat = state["grasp_rel_mat"]
         self._grasp_rel_pos = None if rel_pos is None else np.asarray(rel_pos).copy()
         self._grasp_rel_mat = None if rel_mat is None else np.asarray(rel_mat).copy()
+        saved_streak = state.get("contact_streak", {})
+        self._contact_streak = {
+            name: int(saved_streak.get(name, 0)) for name in CUBE_NAMES
+        }
 
     def cube_pos(self, name: str) -> np.ndarray:
         return self.data.body(name).xpos.copy()
@@ -343,6 +366,26 @@ class FrankaStackEnv:
                 left = True
             elif other == self._right_pad:
                 right = True
+        return left, right
+
+    def pad_normal_forces(self, name: str) -> tuple[float, float]:
+        """Sum positive normal contact force on both finger pads."""
+        cube = self._cube_geom_id[name]
+        left = right = 0.0
+        force = np.zeros(6)
+        for index, contact in enumerate(self.data.contact[: self.data.ncon]):
+            g1, g2 = int(contact.geom1), int(contact.geom2)
+            if cube not in (g1, g2):
+                continue
+            other = g2 if g1 == cube else g1
+            if other not in (self._left_pad, self._right_pad):
+                continue
+            mujoco.mj_contactForce(self.model, self.data, index, force)
+            value = max(0.0, float(force[0]))
+            if other == self._left_pad:
+                left += value
+            else:
+                right += value
         return left, right
 
     def cube_upright(self, name: str) -> bool:
@@ -442,80 +485,117 @@ class FrankaStackEnv:
         joint_jerk_norm = float(np.linalg.norm(joint_jerk))
         prev_qpos = self.data.qpos[0:7].copy()
 
-        # Kinematic arm: the joints track the commanded position exactly (the
-        # position controller only does kinematics, with no gravity sag).
+        # The arm always receives joint position targets.  In kinematic mode
+        # it is teleported for legacy compatibility.  In contact mode it is
+        # integrated by the high-gain position servos with inertial/gravity
+        # bias compensation, preserving physically consistent pad velocity
+        # so MuJoCo friction can carry a pinched block.
         arm_q = np.clip(a[0:7], self.model.jnt_range[:7, 0], self.model.jnt_range[:7, 1])
-        # Opening >= 0.02 releases; closing below half-open engages the
-        # kinematic centre grasp.  Reflect that command in the recorded finger
-        # joint state and in the wrist image.
-        gripper_q = 0.04 if float(a[7]) >= 0.02 else 0.0
-        self.data.qpos[0:7] = arm_q
-        self.data.qpos[7:9] = gripper_q
-        self.data.qvel[:9] = 0.0
-        self.data.ctrl[:8] = np.concatenate([arm_q, [gripper_q]])
+        finger_command = float(a[7])
+        closing_command = finger_command < 0.02
+        gripper_q = 0.0 if closing_command else 0.04
         mujoco.mj_forward(self.model, self.data)
 
-        # Centred grasp: closing the fingers (< 0.02) attaches the nearest
-        # block and pins it, upright, at the centre of the gripper between the
-        # fingertips.  New yaw-aware tasks require the finger axis to align
-        # with one of the square block's sides before attachment.
+        # Measure the geometry of a new close transition before advancing the
+        # physics.  Orientation alignment is required in both grasp modes.
         grasp_event = False
         grasp_yaw_error = 0.0
         grasp_aligned = False
-        if float(a[7]) < 0.02:
-            if self._grasped_name is None:
-                best, best_d = None, 0.08
-                for n in CUBE_NAMES:
-                    d = float(np.linalg.norm(self.cube_pos(n) - self.gripper_pos()))
-                    if d < best_d:
-                        best, best_d = n, d
-                if best is not None:
-                    grasp_event = bool(float(last[7]) >= 0.02)
-                    grasp_yaw_error = abs(self.grasp_yaw_error(best))
-                    grasp_aligned = (
-                        not self.cfg.require_grasp_alignment
-                        or grasp_yaw_error <= self.cfg.grasp_alignment_tol
-                    )
-                    if grasp_aligned:
-                        self._grasped_name = best
-                        sp = self.gripper_pos()
-                        sm = self.data.site_xmat[self._gripper_site_id].reshape(3, 3)
-                        cup_len = self.cfg.block_half[2] + 0.02
-                        # Hang the block straight down in the world (upright) while
-                        # preserving its randomized yaw around z.
-                        bp = sp - np.array([0.0, 0.0, cup_len])
-                        yaw = self.block_yaw(best)
-                        block_rot = np.array(
-                            [
-                                [math.cos(yaw), -math.sin(yaw), 0.0],
-                                [math.sin(yaw), math.cos(yaw), 0.0],
-                                [0.0, 0.0, 1.0],
-                            ],
-                            dtype=np.float64,
-                        )
-                        quat = np.empty(4)
-                        mujoco.mju_mat2Quat(quat, block_rot.ravel())
-                        qadr = self._cube_qposadr[best]
-                        self.data.qpos[qadr : qadr + 3] = bp
-                        self.data.qpos[qadr + 3 : qadr + 7] = quat
-                        self._grasp_rel_pos = sm.T @ (bp - sp)
-                        self._grasp_rel_mat = sm.T @ block_rot
-        else:
-            self._grasped_name = None
+        best, best_d = None, 0.08
+        if (
+            self.cfg.grasp_mode == "contact"
+            and closing_command
+            and self._grasped_name is None
+        ):
+            for n in CUBE_NAMES:
+                d = float(np.linalg.norm(self.cube_pos(n) - self.gripper_pos()))
+                if d < best_d:
+                    best, best_d = n, d
+            if best is not None:
+                grasp_event = bool(float(last[7]) >= 0.02)
+                grasp_yaw_error = abs(self.grasp_yaw_error(best))
+                grasp_aligned = (
+                    not self.cfg.require_grasp_alignment
+                    or grasp_yaw_error <= self.cfg.grasp_alignment_tol
+                )
 
-        # Kinematic follow: keep the centred block rigidly under the gripper.
-        if self._grasped_name is not None:
-            sp = self.gripper_pos()
-            sm = self.data.site_xmat[self._gripper_site_id].reshape(3, 3)
-            bp = sp + sm @ self._grasp_rel_pos
-            bm = sm @ self._grasp_rel_mat
-            quat = np.empty(4)
-            mujoco.mju_mat2Quat(quat, bm.ravel())
-            qadr = self._cube_qposadr[self._grasped_name]
-            vrad = self._cube_qveladr[self._grasped_name]
-            self.data.qpos[qadr : qadr + 3] = bp
-            self.data.qpos[qadr + 3 : qadr + 7] = quat
-            self.data.qvel[vrad : vrad + 6] = 0.0
+        if self.cfg.grasp_mode == "kinematic":
+            # Legacy behaviour: force finger opening and attach the nearest
+            # aligned cube rigidly.  This is retained only for old experiments.
+            self.data.qpos[0:7] = arm_q
+            self.data.qpos[7:9] = gripper_q
+            self.data.qvel[:9] = 0.0
+            self.data.ctrl[:8] = np.concatenate([arm_q, [gripper_q]])
+            mujoco.mj_forward(self.model, self.data)
+            if closing_command:
+                if self._grasped_name is None:
+                    best, best_d = None, 0.08
+                    for n in CUBE_NAMES:
+                        d = float(
+                            np.linalg.norm(self.cube_pos(n) - self.gripper_pos())
+                        )
+                        if d < best_d:
+                            best, best_d = n, d
+                    if best is not None:
+                        grasp_event = bool(float(last[7]) >= 0.02)
+                        grasp_yaw_error = abs(self.grasp_yaw_error(best))
+                        grasp_aligned = (
+                            not self.cfg.require_grasp_alignment
+                            or grasp_yaw_error <= self.cfg.grasp_alignment_tol
+                        )
+                if self._grasped_name is None and best is not None and grasp_aligned:
+                    self._grasped_name = best
+                    sp = self.gripper_pos()
+                    sm = self.data.site_xmat[self._gripper_site_id].reshape(3, 3)
+                    cup_len = self.cfg.block_half[2] + 0.02
+                    bp = sp - np.array([0.0, 0.0, cup_len])
+                    yaw = self.block_yaw(best)
+                    block_rot = np.array(
+                        [
+                            [math.cos(yaw), -math.sin(yaw), 0.0],
+                            [math.sin(yaw), math.cos(yaw), 0.0],
+                            [0.0, 0.0, 1.0],
+                        ],
+                        dtype=np.float64,
+                    )
+                    quat = np.empty(4)
+                    mujoco.mju_mat2Quat(quat, block_rot.ravel())
+                    qadr = self._cube_qposadr[best]
+                    self.data.qpos[qadr : qadr + 3] = bp
+                    self.data.qpos[qadr + 3 : qadr + 7] = quat
+                    self._grasp_rel_pos = sm.T @ (bp - sp)
+                    self._grasp_rel_mat = sm.T @ block_rot
+            else:
+                self._grasped_name = None
+
+            if self._grasped_name is not None:
+                sp = self.gripper_pos()
+                sm = self.data.site_xmat[self._gripper_site_id].reshape(3, 3)
+                bp = sp + sm @ self._grasp_rel_pos
+                bm = sm @ self._grasp_rel_mat
+                quat = np.empty(4)
+                mujoco.mju_mat2Quat(quat, bm.ravel())
+                qadr = self._cube_qposadr[self._grasped_name]
+                vrad = self._cube_qveladr[self._grasped_name]
+                self.data.qpos[qadr : qadr + 3] = bp
+                self.data.qpos[qadr + 3 : qadr + 7] = quat
+                self.data.qvel[vrad : vrad + 6] = 0.0
+        else:
+            # Contact mode: keep arm/finger state continuous and let MuJoCo's
+            # position servos, contacts, friction, and object dynamics resolve
+            # the grasp.  Gravity/inertial arm bias is cancelled so arm motion
+            # remains kinematic from the controller's point of view.
+            self.data.ctrl[:7] = arm_q
+            if gripper_q >= 0.02:
+                # Ramp opening targets so contact force is unloaded gradually;
+                # snapping directly to 0.04 can catch and tilt a placed block.
+                release_target = min(
+                    0.04,
+                    float(self.data.ctrl[7]) + self.cfg.contact_release_step,
+                )
+                self.data.ctrl[7] = release_target
+            else:
+                self.data.ctrl[7] = 0.0
 
         self.last_action = a.copy()
         self._prev_cmd_vel = cmd_vel.copy()
@@ -523,11 +603,55 @@ class FrankaStackEnv:
         self._prev_joint_vel = joint_vel.copy()
         self._prev_joint_acc = joint_acc.copy()
         for _ in range(self.cfg.substeps):
+            if self.cfg.grasp_mode == "contact":
+                self.data.ctrl[:7] = arm_q
+                if gripper_q >= 0.02:
+                    self.data.ctrl[7] = min(
+                        0.04,
+                        float(self.data.ctrl[7]) + self.cfg.contact_release_step,
+                    )
+                else:
+                    self.data.ctrl[7] = 0.0
+                mujoco.mj_forward(self.model, self.data)
+                self.data.qfrc_applied[:] = 0.0
+                self.data.qfrc_applied[:7] = self.data.qfrc_bias[:7]
             mujoco.mj_step(self.model, self.data)
+
+        if self.cfg.grasp_mode == "contact":
+            candidates: list[tuple[float, str]] = []
+            for name in CUBE_NAMES:
+                left_force, right_force = self.pad_normal_forces(name)
+                if left_force > 0.05 and right_force > 0.05:
+                    self._contact_streak[name] += 1
+                else:
+                    self._contact_streak[name] = 0
+                if self._contact_streak[name] < self.cfg.grasp_confirm_steps:
+                    continue
+                if (
+                    self.cfg.require_grasp_alignment
+                    and abs(self.grasp_yaw_error(name)) > self.cfg.grasp_alignment_tol
+                ):
+                    continue
+                left_pad = self.data.geom_xpos[self._left_pad]
+                right_pad = self.data.geom_xpos[self._right_pad]
+                pad_mid = 0.5 * (left_pad + right_pad)
+                center_error = float(np.linalg.norm(self.cube_pos(name) - pad_mid))
+                if center_error <= 2.0 * self.cfg.block_half[2]:
+                    candidates.append((center_error, name))
+
+            if self._grasped_name is not None:
+                keep = self._contact_streak.get(self._grasped_name, 0) > 0
+                if not keep:
+                    self._grasped_name = None
+            if self._grasped_name is None and closing_command and candidates:
+                self._grasped_name = min(candidates)[1]
         if self.stacked():
             self._stack_steps += 1
         else:
-            self._stack_steps = 0
+            # Contact solvers can break/re-form a resting contact for a single
+            # physics step.  Decay the persistence counter instead of wiping
+            # it, while a real fall still clears it within the 20-step window.
+            self._stack_steps = max(0, self._stack_steps - 1)
         self.t += 1
         progress = self.progress()
         dt = float(self.model.opt.timestep) * int(self.cfg.substeps)

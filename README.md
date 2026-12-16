@@ -23,6 +23,7 @@
 - [Franka 腕部相机 + LeRobot 0.7 数据 + ACT-RL](docs/stack_lerobot_act_rl.md)
 - [300-episode yaw 随机化与多方法基准](docs/stack_300_benchmark.md)
 - [yaw 对齐抓取修复与复训结果](docs/stack_yaw_alignment_fix.md)
+- [真实接触对中夹取改造与接触版结果](docs/stack_contact_grasp.md)
 
 ## 运行
 
@@ -80,6 +81,7 @@ OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
 uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
   python scripts/record_franka_stack_lerobot.py \
   --episodes 300 --image-size 128 --randomize --randomize-yaw \
+  --grasp-mode kinematic \
   --output results/franka/stack_lerobot_300_yaw_aligned/dataset
 
 # 2. 训练 BC
@@ -88,12 +90,17 @@ uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with m
   python scripts/run_franka_stack_lerobot_rl.py \
   --dataset results/franka/stack_lerobot_300_yaw_aligned/dataset \
   --output results/franka/stack_lerobot_300_yaw_aligned/bc \
+  --grasp-mode kinematic \
   --rl-iterations 0
 
 # 3. 统一比较 PPO / RECAP / GRPO / RECAP+GRPO
 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
 uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
-  python scripts/benchmark_franka_stack_lerobot.py
+  python scripts/benchmark_franka_stack_lerobot.py \
+  --dataset results/franka/stack_lerobot_300_yaw_aligned/dataset \
+  --bc-checkpoint results/franka/stack_lerobot_300_yaw_aligned/bc_critical6/checkpoint.pt \
+  --output results/franka/stack_lerobot_300_yaw_aligned/benchmark_critical_sel32 \
+  --grasp-mode kinematic
 
 # 4. 用 MuJoCo 原生 viewer 查看修正版 RECAP clamp 推理
 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
@@ -104,7 +111,8 @@ uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with m
 ```
 
 完整数据字段、训练奖励、评估结果和限制见
-[腕部相机 ACT-RL 文档](docs/stack_lerobot_act_rl.md)。
+[腕部相机 ACT-RL 文档](docs/stack_lerobot_act_rl.md)。真实接触夹取版本的改造和实测负结果见
+[真实接触对中夹取改造](docs/stack_contact_grasp.md)。
 
 ## Franka RECAP+GRPO：长时间训练与推理查看
 

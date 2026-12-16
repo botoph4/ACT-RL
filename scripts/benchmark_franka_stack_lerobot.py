@@ -81,12 +81,16 @@ def make_stack_config(
     randomize_yaw: bool,
     with_rewards: bool = False,
     args: argparse.Namespace | None = None,
+    grasp_mode: str | None = None,
 ) -> StackConfig:
+    if grasp_mode is None:
+        grasp_mode = args.grasp_mode if args is not None else "contact"
     kwargs: dict[str, Any] = {
         "randomize": True,
         "randomize_yaw": randomize_yaw and include_yaw,
         "include_yaw": include_yaw,
         "require_grasp_alignment": include_yaw,
+        "grasp_mode": grasp_mode,
     }
     if with_rewards and args is not None:
         kwargs.update(
@@ -131,6 +135,7 @@ def eval_checkpoint(
         include_yaw=include_yaw,
         randomize_yaw=args.randomize_yaw,
         with_rewards=False,
+        grasp_mode=bundle["grasp_mode"],
     )
     image_size = int(bundle["image_size"])
     seed = int(args.eval_seed)
@@ -222,7 +227,12 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument("--rl-iterations", type=int, default=18)
     parser.add_argument("--n-envs", type=int, default=8)
-    parser.add_argument("--horizon", type=int, default=40)
+    parser.add_argument(
+        "--horizon",
+        type=int,
+        default=None,
+        help="defaults to 160 chunks for contact mode and 40 for kinematic",
+    )
     parser.add_argument("--ppo-epochs", type=int, default=2)
     parser.add_argument("--critic-epochs", type=int, default=12)
     parser.add_argument("--critic-batch", type=int, default=64)
@@ -269,11 +279,18 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--eval-every", type=int, default=6)
     parser.add_argument("--randomize-yaw", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--grasp-mode",
+        choices=["contact", "kinematic"],
+        default="contact",
+    )
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
+    if args.horizon is None:
+        args.horizon = 160 if args.grasp_mode == "contact" else 40
     train_device = choose_device(args.train_device)
     eval_device = args.eval_device
     if train_device == "cpu":
@@ -342,6 +359,7 @@ def main() -> None:
             "use_env_state": bundle["use_env_state"],
             "env_state_dim": int(data.env_states.shape[1]),
             "include_yaw": include_yaw,
+            "grasp_mode": args.grasp_mode,
             "chunk_size": CHUNK,
             "exec_horizon": EXEC,
             "action_dim": ACTION_DIM,
@@ -545,6 +563,7 @@ def main() -> None:
                 "group_rollout_chunks": args.group_rollout_chunks,
                 "demo_replay_count": demo_count,
                 "selected_iteration": best_iteration,
+                "grasp_mode": args.grasp_mode,
             },
         }
         method_dir = args.output / method

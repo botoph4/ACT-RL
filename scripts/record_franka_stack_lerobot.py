@@ -161,6 +161,11 @@ def parse_args() -> argparse.Namespace:
         default=10.0,
         help="maximum allowed finger/block-side yaw error at grasp",
     )
+    parser.add_argument(
+        "--grasp-mode",
+        choices=["contact", "kinematic"],
+        default="contact",
+    )
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument(
         "--keep-failed",
@@ -184,6 +189,7 @@ def main() -> None:
         randomize=args.randomize,
         randomize_yaw=args.randomize_yaw,
         include_yaw=True,
+        grasp_mode=args.grasp_mode,
         yaw_range=(args.yaw_min, args.yaw_max),
         require_grasp_alignment=True,
         grasp_alignment_tol=math.radians(args.grasp_alignment_tol_deg),
@@ -317,6 +323,7 @@ def main() -> None:
         "control_dt_s": 1.0 / fps,
         "image_size": args.image_size,
         "camera": "wrist",
+        "grasp_mode": cfg.grasp_mode,
         "randomize": args.randomize,
         "randomize_yaw": args.randomize_yaw,
         "yaw_range_rad": [args.yaw_min, args.yaw_max],

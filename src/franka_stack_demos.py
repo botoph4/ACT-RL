@@ -124,7 +124,7 @@ def _move_cartesian_pose(
     gripper,
     q_seed,
     target_R=None,
-    max_step=0.02,
+    max_step=None,
     min_steps=4,
 ):
     """Move in a straight Cartesian line while preserving the target pose.
@@ -135,6 +135,11 @@ def _move_cartesian_pose(
     start = env.gripper_pos().copy()
     target = np.asarray(target_xyz, dtype=np.float64)
     distance = float(np.linalg.norm(target - start))
+    if max_step is None:
+        if env.cfg.grasp_mode == "contact":
+            max_step = 0.0075
+        else:
+            max_step = 0.02
     steps = max(int(min_steps), int(np.ceil(distance / float(max_step))))
     q = np.clip(np.asarray(q_seed, dtype=np.float64).copy(), ik.lo, ik.hi)
     if target_R is None:
@@ -151,12 +156,22 @@ def _rotate_down_yaw(
     target_yaw: float,
     gripper,
     q_seed,
-    min_steps: int = 6,
-    max_step_rad: float = np.deg2rad(12.0),
+    min_steps: int | None = None,
+    max_step_rad: float | None = None,
 ):
     """Rotate a downward gripper to ``target_yaw`` without translating it."""
     q = np.clip(np.asarray(q_seed, dtype=np.float64).copy(), ik.lo, ik.hi)
     target_p, current_R = ik.forward(q)
+    if min_steps is None:
+        if ik.env.cfg.grasp_mode == "contact":
+            min_steps = 10
+        else:
+            min_steps = 6
+    if max_step_rad is None:
+        if ik.env.cfg.grasp_mode == "contact":
+            max_step_rad = np.deg2rad(2.0)
+        else:
+            max_step_rad = np.deg2rad(12.0)
     current_yaw = matrix_down_yaw(current_R)
     delta = wrap_angle(float(target_yaw) - current_yaw)
     if abs(delta) < 1e-5:
@@ -205,7 +220,6 @@ def generate_stack_demos(
         stack_x, stack_y = env.cfg.stack_xy
         # Centred suction: the block is attached upright at the centre of the
         # gripper, between the fingertips.
-        grasp_site_z = 2.0 * env.cfg.block_half[2] + 0.02
         travel_z = 0.30
         cup_len = env.cfg.block_half[2] + 0.02
 
@@ -229,12 +243,25 @@ def generate_stack_demos(
         # within ~12 degrees of this orientation, so this short joint-space
         # transition avoids a large orientation snap before the first grasp.
         down_home = ik.solve_down(env.gripper_pos(), HOME_Q)
-        for a in _interp(env, down_home, 0.04, 8):
+        home_steps = 16 if env.cfg.grasp_mode == "contact" else 8
+        for a in _interp(env, down_home, 0.04, home_steps):
             record_and_step(a)
 
         for name in CUBE_NAMES:
             cube = env.cube_pos(name)
             cx, cy = float(cube[0]), float(cube[1])
+            if env.cfg.grasp_mode == "contact":
+                # Align the physical pad centres (not the wrist site) with the
+                # cube centre.  The pads sit ~3.65 mm below the gripper site.
+                mujoco.mj_forward(env.model, env.data)
+                pad_mid_z = 0.5 * (
+                    env.data.geom_xpos[env._left_pad][2]
+                    + env.data.geom_xpos[env._right_pad][2]
+                )
+                site_pad_offset = float(env.gripper_pos()[2] - pad_mid_z)
+                grasp_site_z = float(cube[2] + site_pad_offset)
+            else:
+                grasp_site_z = 2.0 * env.cfg.block_half[2] + 0.02
             current_R = ik.forward(env.data.qpos[0:7])[1]
             current_yaw = matrix_down_yaw(current_R)
             grasp_yaw = aligned_square_yaw(env.block_yaw(name), current_yaw)
@@ -260,6 +287,7 @@ def generate_stack_demos(
 
             # Straight Cartesian-z descent with the finger axis aligned to the
             # randomly rotated square block.
+            last_descent = None
             for a in _move_cartesian_pose(
                 env,
                 ik,
@@ -268,10 +296,27 @@ def generate_stack_demos(
                 env.data.qpos[0:7].copy(),
                 target_R=grasp_R,
             ):
+                last_descent = a.copy()
                 record_and_step(a)
 
-            # One close command engages the aligned centre grasp.
-            record_and_step(np.concatenate([env.data.qpos[0:7], [0.0]]).astype(np.float32))
+            if env.cfg.grasp_mode == "contact":
+                assert last_descent is not None
+                # Let the position servos settle at the grasp pose before
+                # applying closing force, then hold closure for contact
+                # confirmation.
+                for _ in range(6):
+                    record_and_step(
+                        np.concatenate([last_descent[:7], [0.04]]).astype(np.float32)
+                    )
+                close_pose = last_descent[:7].copy()
+                for _ in range(6):
+                    record_and_step(
+                        np.concatenate([close_pose, [0.0]]).astype(np.float32)
+                    )
+            else:
+                record_and_step(
+                    np.concatenate([env.data.qpos[0:7], [0.0]]).astype(np.float32)
+                )
             if not env.grasped(name):
                 print(
                     f"  [ep {ep}] {name} grasp failed at {cube[:2]} "
@@ -280,6 +325,7 @@ def generate_stack_demos(
                 break
 
             # Straight Cartesian-z lift while preserving the aligned pose.
+            last_lift = None
             for a in _move_cartesian_pose(
                 env,
                 ik,
@@ -288,7 +334,14 @@ def generate_stack_demos(
                 env.data.qpos[0:7].copy(),
                 target_R=grasp_R,
             ):
+                last_lift = a.copy()
                 record_and_step(a)
+            if env.cfg.grasp_mode == "contact":
+                assert last_lift is not None
+                for _ in range(6):
+                    record_and_step(
+                        np.concatenate([last_lift[:7], [0.0]]).astype(np.float32)
+                    )
 
             # Where must this block end up?  The support is the table for
             # green and the block below for red/blue.
@@ -315,6 +368,7 @@ def generate_stack_demos(
                 record_and_step(a)
 
             # Straight Cartesian lateral move above the support.
+            last_lateral = None
             for a in _move_cartesian_pose(
                 env,
                 ik,
@@ -323,13 +377,36 @@ def generate_stack_demos(
                 env.data.qpos[0:7].copy(),
                 target_R=place_R,
             ):
+                last_lateral = a.copy()
                 record_and_step(a)
+            if env.cfg.grasp_mode == "contact":
+                assert last_lateral is not None
+                for _ in range(4):
+                    record_and_step(
+                        np.concatenate([last_lateral[:7], [0.0]]).astype(np.float32)
+                    )
             if not env.grasped(name):
                 print(f"  [ep {ep}] {name} dropped during carry")
                 break
 
             target_center = support_top + env.cfg.block_half[2]
-            site_z = target_center + cup_len
+            if env.cfg.grasp_mode == "contact":
+                mujoco.mj_forward(env.model, env.data)
+                pad_mid_z = 0.5 * (
+                    env.data.geom_xpos[env._left_pad][2]
+                    + env.data.geom_xpos[env._right_pad][2]
+                )
+                # While carried, the pad midpoint should be at the cube centre.
+                pad_to_cube_z = float(env.cube_pos(name)[2] - pad_mid_z)
+                site_z = float(
+                    target_center
+                    + site_pad_offset
+                    - pad_to_cube_z
+                    + env.cfg.contact_placement_clearance
+                )
+            else:
+                site_z = target_center + cup_len
+            last_place = None
             for a in _move_cartesian_pose(
                 env,
                 ik,
@@ -338,12 +415,24 @@ def generate_stack_demos(
                 env.data.qpos[0:7].copy(),
                 target_R=place_R,
             ):
+                last_place = a.copy()
                 record_and_step(a)
-            q_cur = env.data.qpos[0:7].copy()
-
-            # One release at contact; duplicated release holds are unnecessary
-            # because the env clears the grasp flag immediately.
-            record_and_step(np.concatenate([q_cur, [0.04]]).astype(np.float32))
+            if env.cfg.grasp_mode == "contact":
+                assert last_place is not None
+                for _ in range(3):
+                    record_and_step(
+                        np.concatenate([last_place[:7], [0.0]]).astype(np.float32)
+                    )
+                release_pose = last_place[:7].copy()
+                for _ in range(12):
+                    record_and_step(
+                        np.concatenate([release_pose, [0.04]]).astype(np.float32)
+                    )
+            else:
+                q_cur = env.data.qpos[0:7].copy()
+                record_and_step(
+                    np.concatenate([q_cur, [0.04]]).astype(np.float32)
+                )
 
             # Straight Cartesian-z retreat to the travel height.
             for a in _move_cartesian_pose(
@@ -357,8 +446,9 @@ def generate_stack_demos(
                 record_and_step(a)
 
         # Let the final stack settle so the contact predicate stabilises.
+        hold_q = env.data.ctrl[:7].copy()
         for _ in range(40):
-            record_and_step(np.concatenate([env.data.qpos[0:7], [0.04]]).astype(np.float32))
+            record_and_step(np.concatenate([hold_q, [0.04]]).astype(np.float32))
 
         ok = env.success()
         successes += int(ok)
