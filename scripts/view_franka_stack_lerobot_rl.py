@@ -81,6 +81,12 @@ def parse_args() -> argparse.Namespace:
         default="world",
         help="camera shown in the native MuJoCo viewer",
     )
+    parser.add_argument(
+        "--wrist-view-size",
+        type=int,
+        default=192,
+        help="size of the live wrist-camera overlay; 0 disables it",
+    )
     parser.add_argument("--headless", action="store_true")
     return parser.parse_args()
 
@@ -112,8 +118,29 @@ def sync_viewer(
     episodes: int,
     steps: int,
     predicted_progress: float,
+    wrist_renderer: WristCameraRenderer | None = None,
     success: bool = False,
 ) -> None:
+    if wrist_renderer is not None:
+        wrist_rgb = wrist_renderer.render(env.data)
+        viewport = viewer.viewport
+        margin = 12
+        overlay_size = min(
+            wrist_rgb.shape[0],
+            max(64, viewport.width - 2 * margin),
+            max(64, viewport.height - 2 * margin),
+        )
+        if overlay_size < wrist_rgb.shape[0]:
+            step = max(1, wrist_rgb.shape[0] // overlay_size)
+            wrist_rgb = wrist_rgb[::step, ::step]
+            overlay_size = wrist_rgb.shape[0]
+        image_rect = mujoco.MjrRect(
+            max(margin, viewport.width - overlay_size - margin),
+            margin,
+            overlay_size,
+            overlay_size,
+        )
+        viewer.set_images((image_rect, wrist_rgb))
     viewer.set_texts(
         [
             (
@@ -208,6 +235,11 @@ def main() -> None:
             done = False
             steps = 0
             wrist_renderer = WristCameraRenderer(model, size=bundle["image_size"])
+            wrist_view_renderer = (
+                WristCameraRenderer(model, size=args.wrist_view_size)
+                if not args.headless and args.wrist_view_size > 0
+                else None
+            )
 
             chunk = None
             chunk_index = EXEC
@@ -263,12 +295,15 @@ def main() -> None:
                             episodes=args.episodes,
                             steps=steps,
                             predicted_progress=predicted_progress,
+                            wrist_renderer=wrist_view_renderer,
                         )
                         remaining = 1.0 / args.fps - (time.perf_counter() - tick)
                         if remaining > 0:
                             time.sleep(remaining)
             finally:
                 wrist_renderer.close()
+                if wrist_view_renderer is not None:
+                    wrist_view_renderer.close()
 
             ok = env.success()
             total_success += int(ok)
@@ -286,6 +321,7 @@ def main() -> None:
                     episodes=args.episodes,
                     steps=steps,
                     predicted_progress=predicted_progress,
+                    wrist_renderer=None,
                     success=ok,
                 )
                 time.sleep(0.3)

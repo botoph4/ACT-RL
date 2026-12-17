@@ -260,6 +260,8 @@ uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with m
 
 脚本使用 MuJoCo 原生 passive viewer，叠加 policy、episode、步数、实际/预测 progress 和夹取状态。
 `--viewer-camera world` 显示全局视角，`--viewer-camera wrist` 显示策略使用的腕部相机。
+原生 viewer 右下角同时叠加实时腕部相机 RGB 画中画，默认192×192；可用
+`--wrist-view-size 0` 关闭。
 
 ### 测试
 
