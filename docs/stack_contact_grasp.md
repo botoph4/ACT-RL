@@ -252,7 +252,7 @@ smoothness weight=`10`。两组都在 CPU 上降低成功率或增大 jerk，未
 训练 reward 仍包含明显负值（最后一轮训练 mean_reward 约为 −3.30 和 −2.33），
 GRPO 组内优势主要在学习探索噪声，而不是提供足以改进接触精度的稳定长期回报信号。
 
-### 无 DAgger 的 500 条 ACT + RECAP + GRPO 对照
+### 继承旧初始化的无 DAgger 对照（不是纯 500 从零）
 
 为了回答“不用 DAgger，只靠 500 条示教和 RL 后训练能到多少”，使用此前
 300 条非 DAgger BC 权重作为初始化，在 500 条示教上继续训练 progress 条件和
@@ -278,6 +278,34 @@ weight 2，共训练 12 轮；选择集为 seed 1000–1031，最终使用 seed 
 但无法替代学生闭环偏离后的纠正数据。RECAP+GRPO 的组内 reward 信号在接触任务中
 噪声较大，且参考策略较弱时无法稳定补出专家恢复动作；当前最有效的闭环纠错仍是
 阶段感知近邻加脚本 IK 连续恢复 DAgger。
+
+### 严格 pure-500：ACT → GRPO → RECAP
+
+上面的对照使用了 300 条非 DAgger BC 初始化，因此不能回答“只从 500 条从零训练”
+的问题。严格对照现在按以下协议重新完成：
+
+1. 随机初始化 ACT，仅用 500 条示教训练 8 个 epoch（K=12、执行 12 步、
+   progress + 阶段 one-hot），不加载旧 checkpoint；
+2. 随机初始化并仅在该 500 条数据上训练 5 个 epoch progress head；
+3. 以 pure-500 ACT 作冻结 reference，第一阶段仅训练 GRPO（关闭 RECAP）；
+4. 第二阶段从第一阶段选中的 GRPO actor 初始化，仅训练 RECAP（关闭 GRPO）；
+5. 全程不使用 DAgger、近邻纠正或脚本恢复样本。
+
+pure-500 ACT 的 8 轮训练将 `raw_l1` 从 0.02717 降到 0.00611；GRPO 阶段选中
+第 4 轮，RECAP 阶段也选中第 4 轮。CPU 100 局结果使用 seed 7000–7099：
+
+| pure-500 顺序路线 | CPU 32 局选择集 | CPU 100 局盲测 | jerk（100 局） | progress MAE（100 局） |
+| --- | ---: | ---: | ---: | ---: |
+| pure-500 ACT | 34.38% | 41% | 0.03084 | 0.1094 |
+| ACT → GRPO | 40.63% | 41% | 0.03178 | 0.0730 |
+| ACT → GRPO → RECAP clamped | **56.25%** | **53%** | **0.02771** | **0.0983** |
+| ACT → GRPO → RECAP single-pass | 50.00% | **53%** | 0.02798 | 0.0938 |
+
+GRPO 在 CPU 32 局上把模式从 34.38% 提升到 40.63%，但 100 局盲测成功率仍与
+BC 同为 41%；主要改善是 progress MAE（0.1094→0.0730）。随后 RECAP 把 32 局
+提高到 56.25%，100 局提高到 53%，并相比 BC 降低 jerk。虽然顺序 RL 有真实增益，
+但仍远低于含闭环专家纠正的 DAgger 路线（97%）。MPS 选择集曾给出 RECAP
+87.5%，CPU 盲测未复现，因此不采用 MPS 数字作最终结论。
 
 ### 可视化腕部相机
 
@@ -347,3 +375,6 @@ uv run --offline --project ../lerobot-v0.7 --with mujoco \
 - `results/franka/stack_contact_500/rl_recap_grpo_conservative/eval_cpu_32.json`
 - `results/franka/stack_contact_500/no_dagger_500_bc4/eval_cpu_32.json`
 - `results/franka/stack_contact_500/no_dagger_500_recap_grpo/eval_cpu_100_seed7000.json`
+- `results/franka/stack_contact_500/pure500_act_bc8/eval_cpu_100_seed7000.json`
+- `results/franka/stack_contact_500/pure500_grpo/eval_cpu_100_seed7000.json`
+- `results/franka/stack_contact_500/pure500_grpo_recap/eval_cpu_100_seed7000.json`

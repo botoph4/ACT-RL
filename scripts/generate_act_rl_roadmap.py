@@ -510,11 +510,11 @@ def generate(output: Path) -> None:
     lane_node(
         draw,
         a_boxes[2],
-        title="500 条纯示教 ACT（无 DAgger）",
-        lines=["非 DAgger BC 初始化 · jerk .02240", "progress MAE .1139 · RL 后 36%"],
+        title="pure-500 ACT（无 DAgger）",
+        lines=["随机初始化 · CPU100盲测 · jerk .03084", "progress MAE .1094 · GRPO 后 41%"],
         accent="#3B82F6",
         soft=BLUE_SOFT,
-        metric="38%",
+        metric="41%",
         metric_color="#2563EB",
     )
     draw_arrow(draw, (1309, 810), (1344, 810), color="#8796AA")
@@ -562,13 +562,13 @@ def generate(output: Path) -> None:
     lane_node(
         draw,
         b_boxes[2],
-        title="97% reference 上叠加 RECAP+GRPO",
-        lines=["CPU32：93.75% / 96.88%", "reference 100% · jerk .00704"],
-        accent=RED,
-        soft=RED_SOFT,
-        metric="负收益",
-        metric_color=RED,
-        metric_size=38,
+        title="pure-500：GRPO → RECAP",
+        lines=["CPU100盲测：GRPO 41% → RECAP 53%", "jerk .02771 · progress .0983"],
+        accent=GREEN_BRIGHT,
+        soft=GREEN_SOFT,
+        metric="53%",
+        metric_color=GREEN,
+        metric_size=40,
     )
     draw_arrow(draw, (1399, 1060), (1429, 1060), color="#A58A55")
     draw_arrow(draw, (1944, 1060), (1974, 1060), color="#A58A55")
@@ -735,10 +735,10 @@ def generate(output: Path) -> None:
             RED_SOFT,
             "×",
             [
-                "BC alone：500 条纯示教盲测仅 38%",
+                "pure-500 ACT：41%；GRPO：41%；RECAP：53%",
                 "旧最近邻 DAgger：单 NN 标签不可靠",
                 "97% 基线上 RECAP+GRPO：93.75–96.88%",
-                "无 DAgger 500 + RL：36% < 38%",
+                "pure-500 顺序 RL 仍远低于 DAgger 97%",
             ],
         ),
     ]
