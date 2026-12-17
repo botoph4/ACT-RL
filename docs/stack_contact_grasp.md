@@ -234,6 +234,24 @@ on-policy 样本、658 条可信近邻动作和 9 条连续恢复 rollout（1080
 97% 是同一仿真随机化范围内的结果，不代表已对更广泛物体、相机外参变化或真机完成
 域外验证。
 
+### 在 97% 基线上接入 RECAP + GRPO
+
+以 97% checkpoint 作为冻结 reference，在 500 条数据的混合 replay 上实际执行了
+RECAP 优势条件模仿与 GRPO 组内相对策略更新；actor 输出经过 reference clamp。
+两组参数均确认保存了 `actor` 和 `rl_config.algorithm=recap_grpo`：
+
+| 配置 | CPU 32 局成功率 | 关节 jerk | progress MAE | 成功局平均步数 |
+| --- | ---: | ---: | ---: | ---: |
+| 97% reference ACT | **100%** | **0.00704** | **0.00735** | **752.8** |
+| RECAP+GRPO，8 轮，选中第 4 轮，clamp 0.003 | 93.75% | 0.00743 | 0.01998 | 761.2 |
+| 保守 RECAP+GRPO，2 轮，clamp 0.0015 | 96.88% | 0.00712 | 0.01350 | 746.5 |
+
+第一组 actor_lr=`1e-6`、smoothness weight=`5`；保守组 actor_lr=`5e-7`、
+smoothness weight=`10`。两组都在 CPU 上降低成功率或增大 jerk，未进入 100 局盲测，
+也没有替换 97% reference。原因判断是当前 reference 已接近该任务上限，而 critic
+训练 reward 仍包含明显负值（最后一轮训练 mean_reward 约为 −3.30 和 −2.33），
+GRPO 组内优势主要在学习探索噪声，而不是提供足以改进接触精度的稳定长期回报信号。
+
 ### 可视化腕部相机
 
 原生 MuJoCo viewer 右下角显示实时腕部相机画中画，默认 **320×320**，直接显示策略
@@ -298,3 +316,5 @@ uv run --offline --project ../lerobot-v0.7 --with mujoco \
 - `results/franka/stack_contact_500/chunk12_dagger/eval_cpu_100_seed7000.json`
 - `results/franka/stack_contact_500/chunk12_dagger_round2_new/eval_cpu_100_seed7000.json`
 - `results/franka/stack_contact_500/chunk12_dagger_round2_new/checkpoint.pt`
+- `results/franka/stack_contact_500/rl_recap_grpo/eval_cpu_32.json`
+- `results/franka/stack_contact_500/rl_recap_grpo_conservative/eval_cpu_32.json`
