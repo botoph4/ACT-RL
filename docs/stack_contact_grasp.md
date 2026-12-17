@@ -252,6 +252,33 @@ smoothness weight=`10`。两组都在 CPU 上降低成功率或增大 jerk，未
 训练 reward 仍包含明显负值（最后一轮训练 mean_reward 约为 −3.30 和 −2.33），
 GRPO 组内优势主要在学习探索噪声，而不是提供足以改进接触精度的稳定长期回报信号。
 
+### 无 DAgger 的 500 条 ACT + RECAP + GRPO 对照
+
+为了回答“不用 DAgger，只靠 500 条示教和 RL 后训练能到多少”，使用此前
+300 条非 DAgger BC 权重作为初始化，在 500 条示教上继续训练 progress 条件和
+12 步 chunk，再仅使用 500 条示教 replay 与 RL 自身 rollout 做 RECAP + GRPO。
+该对照不使用任何 DAgger 成功轨迹、近邻纠正或脚本恢复样本；但初始权重并不是
+随机初始化，因此结果不能宣称为“500 条从零训练”。
+
+RECAP + GRPO 使用较宽松的 actor clamp 0.006、actor LR `2e-6`、smoothness
+weight 2，共训练 12 轮；选择集为 seed 1000–1031，最终使用 seed 7000–7099 的
+100 局 CPU 盲测：
+
+| 无 DAgger 方案 | MPS 32 局选择集 | CPU 32 局 | CPU 100 局盲测 | jerk（100 局） | progress MAE（100 局） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 500 条纯示教 ACT reference | 18.75% | 31.25% | **38%** | **0.02240** | **0.1139** |
+| RECAP+GRPO，选中第 4 轮 actor | 62.50% | 28.13% | 36% | 0.02247 | 0.1220 |
+| RECAP+GRPO，single-pass actor | 37.50% | 28.13% | 36% | 0.02247 | 0.1220 |
+
+设备差异非常明显：MPS 选择集把第 4 轮 actor 判断为明显提升，但独立 CPU 复核中
+没有复现，100 局盲测反而比纯示教 ACT 低 2 个百分点。最终没有把该 actor 作为
+推荐模型，也没有用盲测继续调参。
+
+与 97% DAgger 模型相比，纯无 DAgger 路线的差距说明：500 条示教能改善监督覆盖，
+但无法替代学生闭环偏离后的纠正数据。RECAP+GRPO 的组内 reward 信号在接触任务中
+噪声较大，且参考策略较弱时无法稳定补出专家恢复动作；当前最有效的闭环纠错仍是
+阶段感知近邻加脚本 IK 连续恢复 DAgger。
+
 ### 可视化腕部相机
 
 原生 MuJoCo viewer 右下角显示实时腕部相机画中画，默认 **320×320**，直接显示策略
@@ -318,3 +345,5 @@ uv run --offline --project ../lerobot-v0.7 --with mujoco \
 - `results/franka/stack_contact_500/chunk12_dagger_round2_new/checkpoint.pt`
 - `results/franka/stack_contact_500/rl_recap_grpo/eval_cpu_32.json`
 - `results/franka/stack_contact_500/rl_recap_grpo_conservative/eval_cpu_32.json`
+- `results/franka/stack_contact_500/no_dagger_500_bc4/eval_cpu_32.json`
+- `results/franka/stack_contact_500/no_dagger_500_recap_grpo/eval_cpu_100_seed7000.json`
