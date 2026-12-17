@@ -111,8 +111,8 @@
 - 最初的最近邻 DAgger 产生负结果，不能替代基于显式阶段状态机的专家；
 - 强化平滑 RECAP 把成功率提高到31.25%，并将 jerk 降低32%–38%，证明 RL 能有效
   减少动作抖动；
-- 后续的连续恢复 DAgger、阶段条件与 12 步 chunk 实验将成功率推进到 65.63%，
-  成功局平均 768 步，关节命令 jerk 为 0.01033。
+- 连续恢复 DAgger、阶段条件、12 步 chunk 与 500 条数据将不重叠 100 局 CPU
+  成功率推进到 **97%**，成功局平均 753 步，关节命令 jerk 为 0.00735。
 
 ## 7. 失败诊断：下降走偏与抓错颜色
 
@@ -201,17 +201,38 @@ progress 头或显式任务管理器；这也是当前结果相对真机部署�
 | progress 输入 + 旧 DAgger 数据 | 31.25% | 0.01715 | 0.13928 |
 | progress 输入 + 连续恢复 DAgger，8 步 chunk | 43.75% | 0.01723 | 0.09470 |
 
-12 步 chunk 的两个版本使用相同 32 个未见种子并执行完整 12 步：
+300 条数据上，12 步 chunk 的两个版本使用相同 32 个未见种子并执行完整 12 步：
 
 | 方案 | 成功率 | 关节命令 jerk | progress MAE | 成功局平均步数 |
 | --- | ---: | ---: | ---: | ---: |
 | 12 步示教微调 | 62.50% | 0.01407 | 0.06921 | 780.7 |
-| 12 步连续恢复 DAgger | **65.63%** | **0.01033** | **0.04699** | **767.6** |
+| 12 步连续恢复 DAgger | 65.63% | 0.01033 | 0.04699 | 767.6 |
 
-推荐 checkpoint：
-`results/franka/stack_contact_300/chunk12_recovery_dagger/checkpoint.pt`。
-该 checkpoint 记录 `chunk_size=12`、`exec_horizon=12` 和
-`condition_on_progress=true`。
+### 500 条数据与两轮闭环 DAgger
+
+新增 seed 300–499 的 200 条完整接触示教后，合并数据为 500 个 episode、
+407,959 帧、40 Hz，episode 长度 790–870 帧。新增示教 200/200 成功，
+600/600 次夹取对齐；三色方块的 x/y 位置覆盖全部槽位随机范围，等效 yaw 在
+−45° 到 +45° 范围内均匀覆盖。
+
+所有 500 条模型均使用 `chunk_size=12`、`exec_horizon=12` 和
+`condition_on_progress=true`：
+
+| 阶段 | CPU 32 局（seed 1000–1031） | CPU 100 局盲测 | jerk（100 局） | progress MAE（100 局） |
+| --- | ---: | ---: | ---: | ---: |
+| 500 条示教继续微调 | 84.38% | 71%（seed 5000–5099） | 0.01019 | 0.04193 |
+| 第一轮连续恢复 DAgger，32 条 rollout | 87.50% | 80%（seed 5000–5099） | 0.00947 | 0.03187 |
+| 第二轮连续恢复 DAgger，48 条 rollout | 100%* | **97%**（seed 7000–7099） | **0.00735** | **0.01080** |
+
+`*` 32 局用于选择和对照，不当作最终泛化结果。最终 100 局 seed 7000–7099
+从未参与训练、DAgger 收集或模型选择；同一盲测集上，第一轮模型为 81%，第二轮为
+97%，成功局平均从 756.8 步降到 752.8 步。因此推荐 checkpoint：
+`results/franka/stack_contact_500/chunk12_dagger_round2_new/checkpoint.pt`。
+
+第二轮 DAgger 收集 48 条学生轨迹，其中 37 条成功；训练集额外加入 2317 条成功
+on-policy 样本、658 条可信近邻动作和 9 条连续恢复 rollout（1080 个动作）。
+97% 是同一仿真随机化范围内的结果，不代表已对更广泛物体、相机外参变化或真机完成
+域外验证。
 
 ### 可视化腕部相机
 
@@ -224,27 +245,38 @@ progress 头或显式任务管理器；这也是当前结果相对真机部署�
 ```bash
 cd /Users/xingchenli/Documents/dev/ACT-RL
 
-# 合并300条接触数据
+# 新增 seed 300–499 分片（每片 25 条），随后合并 500 条
+for seed in 300 325 350 375 400 425 450 475; do
+  KMP_DUPLICATE_LIB_OK=TRUE OMP_NUM_THREADS=1 \
+    uv run --offline --project ../lerobot-v0.7 --with mujoco \
+    python scripts/record_franka_stack_lerobot.py \
+    --episodes 25 --seed "$seed" --image-size 128 \
+    --randomize --randomize-yaw --grasp-mode contact \
+    --output "results/franka/stack_contact_500_parts/shard_${seed}/dataset" \
+    --repo-id local/franka_stack_wrist
+done
+
 python scripts/merge_franka_stack_datasets.py \
-  --sources results/franka/stack_contact_100/dataset \
-            results/franka/stack_contact_200_more/dataset \
-  --output results/franka/stack_contact_300/dataset \
-  --repo-id local/franka_stack_contact_300
+  --sources results/franka/stack_contact_300/dataset \
+            results/franka/stack_contact_500_parts/shard_*/dataset \
+  --output results/franka/stack_contact_500/dataset \
+  --repo-id local/franka_stack_contact_500 \
+  --source-repo-id local/franka_stack_wrist
 
 # 在统一 CPU 种子集上评估推荐 checkpoint
 KMP_DUPLICATE_LIB_OK=TRUE OMP_NUM_THREADS=1 \
 uv run --offline --project ../lerobot-v0.7 --with mujoco \
   python scripts/evaluate_franka_stack_lerobot_rl.py \
-  --checkpoint results/franka/stack_contact_300/chunk12_recovery_dagger/checkpoint.pt \
-  --policies act --episodes 32 --seed 1000 --device cpu \
+  --checkpoint results/franka/stack_contact_500/chunk12_dagger_round2_new/checkpoint.pt \
+  --policies act --episodes 100 --seed 7000 --device cpu \
   --exec-steps 12 \
-  --output results/franka/stack_contact_300/chunk12_recovery_dagger/eval_cpu_32.json
+  --output results/franka/stack_contact_500/chunk12_dagger_round2_new/eval_cpu_100_seed7000.json
 
 # 在 MuJoCo 窗口中查看推理
 KMP_DUPLICATE_LIB_OK=TRUE OMP_NUM_THREADS=1 \
 uv run --offline --project ../lerobot-v0.7 --with mujoco \
   mjpython scripts/view_franka_stack_lerobot_rl.py \
-  --checkpoint results/franka/stack_contact_300/chunk12_recovery_dagger/checkpoint.pt \
+  --checkpoint results/franka/stack_contact_500/chunk12_dagger_round2_new/checkpoint.pt \
   --policy act --episodes 3
 ```
 
@@ -260,3 +292,8 @@ uv run --offline --project ../lerobot-v0.7 --with mujoco \
 - `results/franka/stack_contact_300/progress_dagger_recovery_v2/eval_cpu_16.json`
 - `results/franka/stack_contact_300/chunk12_recovery_dagger/eval_cpu_32.json`
 - `results/franka/stack_contact_300/chunk12_recovery_dagger/checkpoint.pt`
+- `results/franka/stack_contact_500/dataset/meta/info.json`
+- `results/franka/stack_contact_500/chunk12_continue2/eval_cpu_100_seed5000.json`
+- `results/franka/stack_contact_500/chunk12_dagger/eval_cpu_100_seed7000.json`
+- `results/franka/stack_contact_500/chunk12_dagger_round2_new/eval_cpu_100_seed7000.json`
+- `results/franka/stack_contact_500/chunk12_dagger_round2_new/checkpoint.pt`
