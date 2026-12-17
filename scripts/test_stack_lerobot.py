@@ -45,7 +45,7 @@ from src.lerobot_stack_act import (
     raw_obs_to_policy_batch,
 )
 from src.stack_recap_grpo import StackRecapGRPOTrainer
-from src.stack_rl import FrankaStackWristVectorEnv
+from src.stack_rl import FrankaStackWristVectorEnv, chunk_smoothness_loss
 
 
 def test_wrist_camera_is_deterministic() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -238,6 +238,12 @@ def test_runtime_camera_injection() -> None:
 
 
 def test_act_rl_actor_smoke() -> None:
+    constant = torch.ones(2, 8, 8)
+    assert float(chunk_smoothness_loss(constant)) == 0.0
+    accelerating = constant.clone()
+    accelerating[:, :, :7] = torch.arange(8).view(1, 8, 1) ** 2
+    assert float(chunk_smoothness_loss(accelerating)) > 0.0
+
     policy = ACTPolicy(build_stack_act_config("cpu", image_size=64, use_vae=False))
     policy.eval()
     reference = make_reference_mean(policy, "cpu")
@@ -324,6 +330,7 @@ def test_advantage_conditioning_and_recap_grpo(dataset_root: Path) -> None:
         actor_lr=1e-6,
         value_lr=1e-3,
         behavior_loss_weight=0.2,
+        smoothness_loss_weight=1.0,
         replay_capacity=64,
         seed=0,
     )
@@ -347,6 +354,8 @@ def test_advantage_conditioning_and_recap_grpo(dataset_root: Path) -> None:
         "recap_action_loss",
         "grpo_policy_loss",
         "grpo_clipped_fraction",
+        "recap_smoothness_loss",
+        "grpo_smoothness_loss",
     }
     assert required.issubset(stats)
     assert all(torch.isfinite(torch.tensor(value)) for value in stats.values())

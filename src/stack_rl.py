@@ -28,6 +28,16 @@ from .lerobot_stack_act import (
 )
 
 
+def chunk_smoothness_loss(actions: torch.Tensor) -> torch.Tensor:
+    """Penalize within-chunk joint acceleration without slowing steady motion."""
+    joints = actions[..., :7]
+    if joints.shape[-2] < 3:
+        return joints.new_zeros(())
+    velocity = joints[..., 1:, :] - joints[..., :-1, :]
+    acceleration = velocity[..., 1:, :] - velocity[..., :-1, :]
+    return acceleration.square().mean()
+
+
 class FrankaStackWristVectorEnv(FrankaStackVectorEnv):
     """Stack vector env with on-demand wrist rendering at chunk boundaries."""
 
@@ -119,6 +129,7 @@ class StackPPOTrainer:
         critic_lr: float = 3e-4,
         value_coef: float = 0.5,
         env_state_dim: int | None = None,
+        smoothness_loss_weight: float = 0.0,
     ):
         self.device = torch.device(device)
         self.actor = actor.to(self.device)
@@ -135,6 +146,7 @@ class StackPPOTrainer:
         self.behavior_penalty = float(behavior_penalty)
         self.behavior_loss_weight = float(behavior_loss_weight)
         self.value_coef = float(value_coef)
+        self.smoothness_loss_weight = float(smoothness_loss_weight)
 
         self.critic = StackCritic(
             input_dim=ROBOT_STATE_DIM + self.env_state_dim + 1
@@ -260,6 +272,7 @@ class StackPPOTrainer:
             "policy_loss": 0.0,
             "value_loss": 0.0,
             "behavior_mse": 0.0,
+            "smoothness_loss": 0.0,
         }
         update_batches = 0
         for _ in range(epochs):
@@ -284,9 +297,11 @@ class StackPPOTrainer:
                     ) * adv
                     policy_loss = -torch.minimum(surrogate_1, surrogate_2).mean()
                     behavior_mse = ((mean - ref_mean[ids]) ** 2).mean()
+                    smoothness = chunk_smoothness_loss(mean)
                 else:
                     policy_loss = torch.zeros((), device=self.device)
                     behavior_mse = torch.zeros((), device=self.device)
+                    smoothness = torch.zeros((), device=self.device)
                 value = self.critic(mini_obs)
                 value_loss = F.mse_loss(value, ret_flat[ids])
                 if update_actor:
@@ -294,6 +309,7 @@ class StackPPOTrainer:
                         policy_loss
                         + self.value_coef * value_loss
                         + self.behavior_loss_weight * behavior_mse
+                        + self.smoothness_loss_weight * smoothness
                     )
                 else:
                     loss = value_loss
@@ -308,6 +324,7 @@ class StackPPOTrainer:
                 stats["policy_loss"] += float(policy_loss.detach().item())
                 stats["value_loss"] += float(value_loss.detach().item())
                 stats["behavior_mse"] += float(behavior_mse.detach().item())
+                stats["smoothness_loss"] += float(smoothness.detach().item())
                 update_batches += 1
 
         for key in stats:

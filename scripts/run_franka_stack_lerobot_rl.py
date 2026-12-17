@@ -172,6 +172,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--gripper-max-deviation", type=float, default=0.08)
     parser.add_argument("--behavior-penalty", type=float, default=0.2)
     parser.add_argument("--behavior-weight", type=float, default=0.2)
+    parser.add_argument(
+        "--actor-smoothness-weight",
+        type=float,
+        default=None,
+        help="within-chunk joint acceleration penalty (default 0.5 for contact)",
+    )
 
     parser.add_argument("--reward-time", type=float, default=0.05)
     parser.add_argument("--reward-jerk", type=float, default=0.05)
@@ -201,6 +207,10 @@ def main() -> None:
     args = parse_args()
     if args.horizon is None:
         args.horizon = 160 if args.grasp_mode == "contact" else 40
+    if args.actor_smoothness_weight is None:
+        args.actor_smoothness_weight = (
+            0.5 if args.grasp_mode == "contact" else 0.0
+        )
     set_seed(args.seed)
     if args.device == "auto":
         device = "mps" if torch.backends.mps.is_available() else ("cuda" if torch.cuda.is_available() else "cpu")
@@ -393,6 +403,7 @@ def main() -> None:
                 actor_lr=args.actor_lr,
                 value_lr=args.critic_lr,
                 behavior_loss_weight=args.behavior_weight,
+                smoothness_loss_weight=args.actor_smoothness_weight,
                 replay_capacity=args.replay_capacity,
                 seed=args.seed,
             )
@@ -415,6 +426,7 @@ def main() -> None:
                 horizon=args.horizon,
                 behavior_penalty=args.behavior_penalty,
                 behavior_loss_weight=args.behavior_weight,
+                smoothness_loss_weight=args.actor_smoothness_weight,
                 actor_lr=args.actor_lr,
                 critic_lr=args.critic_lr,
             )
@@ -575,6 +587,7 @@ def main() -> None:
             "ppo_epochs": args.ppo_epochs,
             "behavior_penalty": args.behavior_penalty,
             "behavior_weight": args.behavior_weight,
+            "actor_smoothness_weight": args.actor_smoothness_weight,
             "critic_warmup": args.critic_warmup,
             "recap_epochs": args.recap_epochs,
             "recap_batch": args.recap_batch,

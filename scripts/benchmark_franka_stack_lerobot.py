@@ -254,6 +254,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--gripper-max-deviation", type=float, default=0.08)
     parser.add_argument("--behavior-penalty", type=float, default=0.2)
     parser.add_argument("--behavior-weight", type=float, default=0.2)
+    parser.add_argument(
+        "--actor-smoothness-weight",
+        type=float,
+        default=None,
+        help="within-chunk joint acceleration penalty (default 0.5 for contact)",
+    )
 
     parser.add_argument("--reward-time", type=float, default=0.05)
     parser.add_argument("--reward-jerk", type=float, default=0.05)
@@ -291,6 +297,10 @@ def main() -> None:
     args = parse_args()
     if args.horizon is None:
         args.horizon = 160 if args.grasp_mode == "contact" else 40
+    if args.actor_smoothness_weight is None:
+        args.actor_smoothness_weight = (
+            0.5 if args.grasp_mode == "contact" else 0.0
+        )
     train_device = choose_device(args.train_device)
     eval_device = args.eval_device
     if train_device == "cpu":
@@ -418,6 +428,7 @@ def main() -> None:
                 horizon=args.horizon,
                 behavior_penalty=args.behavior_penalty,
                 behavior_loss_weight=args.behavior_weight,
+                smoothness_loss_weight=args.actor_smoothness_weight,
                 actor_lr=args.actor_lr,
                 critic_lr=args.critic_lr,
             )
@@ -433,6 +444,7 @@ def main() -> None:
                 actor_lr=args.actor_lr,
                 value_lr=args.critic_lr,
                 behavior_loss_weight=args.behavior_weight,
+                smoothness_loss_weight=args.actor_smoothness_weight,
                 replay_capacity=args.replay_capacity,
                 seed=args.seed,
             )
@@ -564,6 +576,7 @@ def main() -> None:
                 "demo_replay_count": demo_count,
                 "selected_iteration": best_iteration,
                 "grasp_mode": args.grasp_mode,
+                "actor_smoothness_weight": args.actor_smoothness_weight,
             },
         }
         method_dir = args.output / method

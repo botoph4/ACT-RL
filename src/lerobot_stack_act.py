@@ -179,6 +179,21 @@ class StackDatasetArrays:
         return int(self.chunk_indices.shape[0])
 
 
+@dataclass
+class DaggerSamples:
+    """Closed-loop states with expert action chunks for DAgger updates."""
+
+    states: torch.Tensor
+    env_states: torch.Tensor
+    images: torch.Tensor  # uint8 NCHW
+    actions: torch.Tensor  # physical units, [N, CHUNK, ACTION_DIM]
+    progress: torch.Tensor
+
+    @property
+    def sample_count(self) -> int:
+        return int(self.states.shape[0])
+
+
 def load_stack_dataset(
     root: str | Path,
     repo_id: str = "local/franka_stack_wrist",
@@ -311,6 +326,74 @@ def _make_bc_batch(
     )
 
 
+def _make_dagger_batch(
+    samples: DaggerSamples,
+    sample_ids: torch.Tensor,
+    device: str | torch.device,
+) -> dict[str, torch.Tensor]:
+    raw_obs = {
+        OBS_STATE: samples.states[sample_ids],
+        OBS_ENV_STATE: samples.env_states[sample_ids],
+        IMAGE_KEY: samples.images[sample_ids].float() / 255.0,
+    }
+    return raw_obs_to_policy_batch(
+        raw_obs,
+        device=device,
+        actions=samples.actions[sample_ids],
+        action_is_pad=torch.zeros(
+            (len(sample_ids), CHUNK),
+            dtype=torch.bool,
+            device=device,
+        ),
+    )
+
+
+def _optimise_bc_batch(
+    policy: ACTPolicy,
+    optimizer: torch.optim.Optimizer,
+    batch: dict[str, torch.Tensor],
+    sample_weights: torch.Tensor,
+    *,
+    grad_clip: float,
+    device: str | torch.device,
+) -> tuple[float, float, float]:
+    if policy.config.image_features:
+        batch[OBS_IMAGES] = [
+            batch[key] for key in policy.config.image_features
+        ]
+    actions_hat, (mu_hat, log_sigma_x2_hat) = policy.model(batch)
+    abs_err = F.l1_loss(batch[ACTION], actions_hat, reduction="none")
+    valid_mask = ~batch["action_is_pad"].unsqueeze(-1)
+    raw_l1 = (abs_err * valid_mask).sum() / (
+        valid_mask.sum() * abs_err.shape[-1]
+    ).clamp_min(1)
+    weighted_mask = valid_mask * sample_weights.to(device)[:, None, None]
+    l1_loss = (abs_err * weighted_mask).sum() / (
+        weighted_mask.sum() * abs_err.shape[-1]
+    ).clamp_min(1)
+    kld_loss = torch.zeros((), device=device)
+    if policy.config.use_vae and log_sigma_x2_hat is not None:
+        kld_loss = (
+            -0.5
+            * (
+                1
+                + log_sigma_x2_hat
+                - mu_hat.pow(2)
+                - log_sigma_x2_hat.exp()
+            )
+        ).sum(-1).mean()
+    loss = l1_loss + kld_loss * policy.config.kl_weight
+    optimizer.zero_grad(set_to_none=True)
+    loss.backward()
+    nn.utils.clip_grad_norm_(policy.parameters(), grad_clip)
+    optimizer.step()
+    return (
+        float(l1_loss.detach()),
+        float(raw_l1.detach()),
+        float(kld_loss.detach()),
+    )
+
+
 def train_bc(
     policy: ACTPolicy,
     data: StackDatasetArrays,
@@ -322,6 +405,8 @@ def train_bc(
     grad_clip: float = 1.0,
     max_batches_per_epoch: int | None = None,
     critical_weight: float = 4.0,
+    dagger_samples: DaggerSamples | None = None,
+    dagger_repeat: int = 1,
 ) -> dict[str, list[float]]:
     """Behavior-clone ACT, emphasizing grasp/release alignment chunks."""
     optimizer = torch.optim.AdamW(
@@ -367,42 +452,42 @@ def train_bc(
                 break
             ids = perm[i : i + batch_size]
             batch = _make_bc_batch(data, ids, device)
-            if policy.config.image_features:
-                batch[OBS_IMAGES] = [
-                    batch[key] for key in policy.config.image_features
-                ]
-            actions_hat, (mu_hat, log_sigma_x2_hat) = policy.model(batch)
-            abs_err = F.l1_loss(batch[ACTION], actions_hat, reduction="none")
-            valid_mask = ~batch["action_is_pad"].unsqueeze(-1)
-            raw_l1 = (abs_err * valid_mask).sum() / (
-                valid_mask.sum() * abs_err.shape[-1]
-            ).clamp_min(1)
-            weights = sample_weights[ids].to(device)
-            weighted_mask = valid_mask * weights[:, None, None]
-            l1_loss = (abs_err * weighted_mask).sum() / (
-                weighted_mask.sum() * abs_err.shape[-1]
-            ).clamp_min(1)
-            kld_loss = torch.zeros((), device=device)
-            if policy.config.use_vae and log_sigma_x2_hat is not None:
-                kld_loss = (
-                    -0.5
-                    * (
-                        1
-                        + log_sigma_x2_hat
-                        - mu_hat.pow(2)
-                        - log_sigma_x2_hat.exp()
-                    )
-                ).sum(-1).mean()
-            loss = l1_loss + kld_loss * policy.config.kl_weight
-            optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            nn.utils.clip_grad_norm_(policy.parameters(), grad_clip)
-            optimizer.step()
-            l1_acc += float(l1_loss.detach()) * len(ids)
-            raw_l1_acc += float(raw_l1.detach()) * len(ids)
-            kl_acc += float(kld_loss.detach()) * len(ids)
+            l1_loss, raw_l1, kld_loss = _optimise_bc_batch(
+                policy,
+                optimizer,
+                batch,
+                sample_weights[ids],
+                grad_clip=grad_clip,
+                device=device,
+            )
+            l1_acc += l1_loss * len(ids)
+            raw_l1_acc += raw_l1 * len(ids)
+            kl_acc += kld_loss * len(ids)
             examples += len(ids)
             batches += 1
+
+        if dagger_samples is not None and dagger_samples.sample_count > 0:
+            dagger_weights = torch.ones(
+                dagger_samples.sample_count,
+                dtype=torch.float32,
+            )
+            for _ in range(max(1, int(dagger_repeat))):
+                dagger_perm = torch.randperm(dagger_samples.sample_count)
+                for i in range(0, dagger_samples.sample_count, batch_size):
+                    ids = dagger_perm[i : i + batch_size]
+                    batch = _make_dagger_batch(dagger_samples, ids, device)
+                    l1_loss, raw_l1, kld_loss = _optimise_bc_batch(
+                        policy,
+                        optimizer,
+                        batch,
+                        dagger_weights[ids],
+                        grad_clip=grad_clip,
+                        device=device,
+                    )
+                    l1_acc += l1_loss * len(ids)
+                    raw_l1_acc += raw_l1 * len(ids)
+                    kl_acc += kld_loss * len(ids)
+                    examples += len(ids)
         history["l1"].append(l1_acc / max(1, examples))
         history["raw_l1"].append(raw_l1_acc / max(1, examples))
         history["kl"].append(kl_acc / max(1, examples))
@@ -411,6 +496,11 @@ def train_bc(
             f"l1={history['l1'][-1]:.6f} "
             f"raw_l1={history['raw_l1'][-1]:.6f} "
             f"kl={history['kl'][-1]:.6f}"
+            + (
+                f" dagger={dagger_samples.sample_count}"
+                if dagger_samples is not None
+                else ""
+            )
         )
     return history
 

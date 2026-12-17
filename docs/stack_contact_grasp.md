@@ -1,7 +1,7 @@
 # Franka 真实接触对中夹取改造
 
 本页记录把运动学中心吸附替换为 MuJoCo 真实夹指接触、摩擦和夹持力的完整改造，
-以及接触模式下 BC / RL 的实测结果。
+以及300条接触数据、闭环 DAgger 和 RL 平滑优化的结果。
 
 ## 1. 物理环境
 
@@ -13,8 +13,8 @@
 4. 同时检查中心误差、方块边与夹指轴线 yaw 误差；
 5. 搬运过程中任意时刻失去双指接触，抓取状态立即清除；
 6. 放置时在支撑面上方 2 mm 释放，夹指以每步 0.004 m 渐进卸载夹持力；
-7. 空载和搬运统一限制为 0.3 m/s，搬运转腕限制为 2°/控制步；
-8. 堆叠成功要求真实方块间接触、位置、竖直姿态和 10° 相对 yaw 全部满足。
+7. 空载和搬运限制为 0.3 m/s，搬运转腕限制为 2°/控制步；
+8. 堆叠成功要求真实接触、位置、竖直姿态和 10° 相对 yaw 全部满足。
 
 旧 `grasp_mode="kinematic"` 保留用于复现历史运动学实验，不是默认接触流水线。
 
@@ -23,93 +23,115 @@
 旧吸附规划把夹爪 site 放到方块中心上方 40 mm，但真实夹指中心只在 site 下方约
 3.65 mm。旧抓取高度会让夹指停在方块上方约 8 mm，无法接触。
 
-接触模式现按以下关系规划：
+接触模式按夹指真实几何中心规划抓取和放置高度。40 mm 方块可以装入
+95.16 mm 最大开度；闭合接触时指关节约 0.020 m。方块质量64 g，方块/夹指摩擦系数
+为1.0/0.9，夹指 actuator 足以形成稳定力闭合。
 
-- 抓取：夹指几何中心对准方块中心，site z ≈ `cube_z + 0.00365`；
-- 放置：根据夹持块中心相对夹指中心的实际偏移修正 site z；
-- 方块 40 mm，夹指张开中心距 95.16 mm，闭合接触开度约 `0.020 m`；
-- 方块质量 64 g，方块/夹指摩擦系数为 1.0/0.9；
-- 夹指 actuator 位置增益350、阻尼10，闭合保持时可形成稳定力闭合。
+原堆叠区 `(0.42, 0.07)` 距初始槽位最近约84 mm，小于张开的夹爪跨度，会在接近
+下一块时扫倒已放置的塔。接触模式把堆叠区移至 `(0.54, 0.02)`，保持足够净空。
 
-原堆叠区 `(0.42, 0.07)` 距初始抓取槽位最近仅约84 mm，小于张开的夹爪跨度，
-会在接近下一块时扫倒已放置的塔。接触模式把堆叠区移到 `(0.54, 0.02)`，与三个
-初始槽位保持足够净空。
+## 3. 300条接触示教数据
 
-## 3. 接触示教数据
-
-数据位于 `results/franka/stack_contact_100/dataset`：
+最终合并数据位于 `results/franka/stack_contact_300/dataset`，由 seed 0–99 的100条
+和 seed 100–299 的200条使用 LeRobot `aggregate_datasets` 合并：
 
 | 项目 | 结果 |
 | --- | ---: |
-| episode | 100 |
-| 帧数 | 81,459 |
+| episode | 300 |
+| 帧数 | 244,910 |
 | 单局步数范围 | 791–870 |
-| 脚本示教成功率 | 100/100 |
-| 夹取事件 | 300 |
+| 脚本示教成功率 | 300/300 |
+| 夹取事件 | 900 |
 | 对齐夹取率 | 100% |
 | 平均 yaw 误差 | 1.23e-4 rad |
-| 最大 yaw 误差 | 4.65e-4 rad |
-| 闭合指令时实际指关节均值 | 约 0.0201 m |
+| 最大 yaw 误差 | 9.42e-4 rad |
+| 闭合阶段实际指关节均值 | 约 0.0201 m |
 
-实际指关节在闭合阶段不再为 0，而是由方块表面阻挡形成约 0.02 m 的接触开度，
-证明接触和摩擦力真实参与了抓取。
+实际指关节在闭合时由方块阻挡停在接触位置，不再被强制写为0，证明接触和摩擦真实
+参与抓取。
 
-## 4. BC 与 RL 实测
+## 4. BC 与闭环 DAgger
 
-ACT BC 使用同一 LeRobot 0.7 数据格式，12 epoch、batch128、临界 chunk 4×权重，
-随后再训练12 epoch并做8×临界加权微调：
+在100条数据上，12+12+8 epoch 训练后原始 L1 为0.00546，但闭环仍基本不能完成整局。
+从该 checkpoint 在300条数据上继续训练6 epoch、batch128、LR 1e-4、临界权重8：
 
-| 阶段 | 原始 L1 | 接触闭环成功率 | 对齐抓取率 | 最终 progress 均值 |
-| --- | ---: | ---: | ---: | ---: |
-| 12 epoch | 0.00955 | 0% | 41.8% | 0.075 |
-| +12 epoch | 0.00622 | 0% | 85.0% | 0.188 |
-| +8×加权 8 epoch | 0.00546 | 0% | 16.7%（CPU）/ 85.1%（训练期 MPS） | 0.038 |
+| 模型 | 原始 L1 | 8局成功率 | 对齐抓取率 | 关节 jerk | 最终 progress |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 300条继续6 epoch BC | **0.00366** | **25.0%** | 63.3% | 0.04116 | 0.475 |
 
-训练集种子 0 的回放可完成第一块，progress 达到 0.3，对齐率 100%，但无法完成后续
-红、蓝块；未见种子的标准 ACT 闭环为零成功。Temporal ensembling 与逐步重规划也没有
-解决长时程漂移。接触阈值还会放大小数值误差：同一 checkpoint 在训练期 MPS 评估的对齐率
-为85.1%，切换到 CPU 部署评估降为16.7%，这是运动学固定夹取中不会出现的敏感性。
+训练集种子10000–10007上该 BC 学生成功3/8，说明扩展数据已使策略产生真实成功轨迹。
 
-接触模式的 RL rollout 默认扩展为160 chunk（约960控制步），以覆盖完整 episode。
-从最终 BC 继续训练18轮：
+### 闭环 DAgger 实现
 
-| 方法 | 训练最高成功 | 8局测试成功 | 对齐抓取率 | progress MAE |
-| --- | ---: | ---: | ---: | ---: |
-| RECAP | 0% | 0% | 10.4% | 0.216 |
-| RECAP+GRPO | 0% | 0% | 31.2% | 0.338 |
+新增 `scripts/run_franka_contact_dagger.py`：
 
-## 5. 解读
+1. student 在真实接触环境执行当前 ACT；
+2. 在每一组动作决策点渲染腕部图像、记录机器人/环境状态；
+3. 对失败 episode 的访问状态检索最近脚本示教状态；
+4. 回填专家8步动作 chunk，与原始数据联合微调；
+5. 只保留失败轨迹作为纠正数据，支持多轮 checkpoint 与评估选择。
 
-真实接触改造本身成功：脚本规划器在100个随机场景中100%完成真实摩擦夹取与释放。
-失败发生在 ACT 闭环模仿，而不是方块夹不住：
+在300条基线上采集5个失败 episode 的1000个纠正状态，原始 L1 降到0.00313。但相同8局
+闭环成功率从25%降到0%。最近邻标准化距离约3.27，说明学生失败状态离示教分布较远，
+最近邻专家动作不可靠。当前保留未加 DAgger 的300条 BC，不把低 L1 误当成闭环改善。
 
-- 接触约束把成功变成对位置、yaw、闭合时机和保持时间的窄阈值条件；
-- 800步长轨迹中很小的单步误差会累积为错过接触或提前闭爪；
-- 成功信号在 RL 中极稀疏，从零成功 BC 出发的18轮更新无法跨过门槛。
+## 5. RL 动作平滑
 
-因此当前结果验证了“运动学固定夹取会高估 ACT-RL 成功率”。若要把接触模式训练到高
-成功率，下一步应采用闭环 DAgger：在学生策略访问的状态上用路径规划器/专家控制器
-生成纠正动作，或采用接触阶段显式状态机 + ACT 残差，而不是继续增加离线 BC epoch。
+接触模式 RL rollout 使用160 chunk（约960步），覆盖完整 episode。除原 jerk/加速度
+奖励外新增 chunk 内关节二阶差分损失，只作用于7个机械臂关节，不惩罚必要的夹爪开合：
 
-## 6. 复现
+- 接触模式默认 `actor_smoothness_weight=0.5`；
+- 强化平滑实验使用 `actor_smoothness_weight=5.0`；
+- 同时提高 `reward_jerk=0.5`、`reward_qacc=0.005` 和 behavior anchor。
+
+16局 CPU 统一测试：
+
+| 方法 | 成功率 | 关节 jerk | 关节加速度 | 对齐抓取率 | progress MAE |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 300条 BC | 25.0% | 0.03978 | 56.54 | 22.95% | 0.1364 |
+| 强化平滑 RECAP clamp | **31.3%** | **0.02703** | **41.53** | 72.29% | 0.1459 |
+| 强化平滑 RECAP 单前向 | **31.3%** | **0.02487** | **40.24** | 69.88% | 0.1450 |
+
+强化平滑 RL 相对 BC：
+
+- 成功率提高6.25个百分点；
+- clamp jerk 降低32.1%，单前向 jerk 降低37.5%；
+- 关节加速度降低26.5%–28.8%；
+- 对齐抓取率从22.95%提高到约70%；
+- progress MAE 略差约7%，说明平滑动作不自动改善冻结 progress 头。
+
+中等平滑权重在8局上曾出现 jerk 改善，但16局没有稳定收益；强平滑权重与更高奖励
+约束在16局上得到稳定的32%–38% jerk 降幅，说明 RL 可以优化动作平滑，但需要足够强
+的平滑信号。
+
+## 6. 结论
+
+- 真实接触改造与300条脚本数据均成功，脚本成功率300/300；
+- 数据扩展到300条使接触 BC 从0%提升到25%；
+- 当前最近邻 DAgger 实现完整但产生负结果，不能替代基于显式阶段状态机的专家；
+- 强化平滑 RECAP 把成功率提高到31.25%，并将 jerk 降低32%–38%，证明 RL 能有效
+  减少动作抖动；
+- 接触任务的最终瓶颈仍是长时程闭环成功率，需要更可靠的交互式专家重标或阶段残差策略。
+
+## 7. 复现
 
 ```bash
 cd /Users/xingchenli/Documents/dev/ACT-RL
 
-UV_OFFLINE=1 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
-uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
-  python -u scripts/record_franka_stack_lerobot.py \
-  --episodes 100 --image-size 128 --randomize --randomize-yaw \
-  --grasp-mode contact --grasp-alignment-tol-deg 10 \
-  --output results/franka/stack_contact_100/dataset
+# 合并300条接触数据
+python scripts/merge_franka_stack_datasets.py \
+  --sources results/franka/stack_contact_100/dataset \
+            results/franka/stack_contact_200_more/dataset \
+  --output results/franka/stack_contact_300/dataset \
+  --repo-id local/franka_stack_contact_300
 ```
 
 主要结果：
 
-- `results/franka/stack_contact_100/record_summary.json`
-- `results/franka/stack_contact_100/bc/metrics.json`
-- `results/franka/stack_contact_100/bc_stage2/metrics.json`
-- `results/franka/stack_contact_100/bc_critical8/metrics.json`
-- `results/franka/stack_contact_100/benchmark/bc_eval_8.json`
-- `results/franka/stack_contact_100/benchmark/recap/eval_8.json`
-- `results/franka/stack_contact_100/benchmark/recap_grpo/eval_8.json`
+- `results/franka/stack_contact_300/dataset/meta/info.json`
+- `results/franka/stack_contact_300/bc_continue6/eval_cpu_8.json`
+- `results/franka/stack_contact_300/dagger_failed_only/eval_cpu_8.json`
+- `results/franka/stack_contact_300/rl_smooth/benchmark_results.json`
+- `results/franka/stack_contact_300/rl_smooth/bc_eval_16.json`
+- `results/franka/stack_contact_300/rl_smooth_strong/eval_16.json`
+- `results/franka/stack_contact_300/rl_smooth_strong/checkpoint.pt`
