@@ -236,9 +236,10 @@ on-policy 样本、658 条可信近邻动作和 9 条连续恢复 rollout（1080
 
 ### 可视化腕部相机
 
-原生 MuJoCo viewer 右下角新增实时腕部相机画中画，默认192×192，直接显示策略实际
-使用的同机位画面；`--wrist-view-size 0` 可关闭，`--viewer-camera wrist` 可把主窗口
-切到腕部相机。
+原生 MuJoCo viewer 右下角显示实时腕部相机画中画，默认 **320×320**，直接显示策略
+实际使用的同机位画面；`--wrist-view-size` 可调整尺寸，设为 `0` 可关闭。
+策略/回合/步数、actual/predicted progress、抓取与成功状态分别位于左上、右上、
+左下角，不再叠加覆盖。`--viewer-camera wrist` 可把主窗口切到腕部相机。
 
 ## 9. 复现
 

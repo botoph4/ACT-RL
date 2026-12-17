@@ -12,6 +12,7 @@ import re
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import mujoco
 import numpy as np
@@ -47,6 +48,11 @@ from src.lerobot_stack_act import (
 from src.stack_recap_grpo import StackRecapGRPOTrainer
 from src.stack_recovery import ScriptedRecoveryPlanner
 from src.stack_rl import FrankaStackWristVectorEnv, chunk_smoothness_loss
+from scripts.view_franka_stack_lerobot_rl import (
+    resize_square_rgb,
+    sync_viewer,
+    wrist_overlay_rect,
+)
 
 
 def test_wrist_camera_is_deterministic() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -312,6 +318,57 @@ def test_act_rl_actor_smoke() -> None:
     assert logp.shape == (2,) and torch.isfinite(logp).all()
 
 
+def test_viewer_overlay_layout() -> None:
+    viewport = SimpleNamespace(width=1200, height=900)
+    rect = wrist_overlay_rect(viewport, 320)
+    assert (rect.left, rect.bottom, rect.width, rect.height) == (864, 16, 320, 320)
+    sample = np.zeros((320, 320, 3), dtype=np.uint8)
+    assert resize_square_rgb(sample, 192).shape == (192, 192, 3)
+
+    class FakeViewer:
+        def __init__(self):
+            self.viewport = viewport
+            self.images = None
+            self.texts = None
+
+        def set_images(self, value):
+            self.images = value
+
+        def set_texts(self, value):
+            self.texts = value
+
+        def sync(self):
+            pass
+
+    renderer = SimpleNamespace(render=lambda _data: sample)
+    env = SimpleNamespace(
+        progress=lambda: 0.3,
+        _grasped_name="red_box",
+        data=None,
+    )
+    viewer = FakeViewer()
+    sync_viewer(
+        viewer,
+        env,
+        policy="act",
+        episode=1,
+        episodes=3,
+        steps=42,
+        predicted_progress=0.31,
+        wrist_renderer=renderer,
+        success=False,
+    )
+    assert viewer.images[0].left == 864
+    assert viewer.images[1].shape == (320, 320, 3)
+    grid_positions = [item[1] for item in viewer.texts]
+    assert len(grid_positions) == len(set(grid_positions)) == 3
+    assert set(grid_positions) == {
+        mujoco.mjtGridPos.mjGRID_TOPLEFT,
+        mujoco.mjtGridPos.mjGRID_TOPRIGHT,
+        mujoco.mjtGridPos.mjGRID_BOTTOMLEFT,
+    }
+
+
 def test_advantage_conditioning_and_recap_grpo(dataset_root: Path) -> None:
     policy = ACTPolicy(build_stack_act_config("cpu", image_size=64, use_vae=False))
     policy.eval()
@@ -409,6 +466,8 @@ def main() -> None:
     print("PASS LeRobot 0.7 dataset round-trip / chunk loader")
     test_act_rl_actor_smoke()
     print("PASS ACT-RL actor forward / backward")
+    test_viewer_overlay_layout()
+    print("PASS non-overlapping viewer overlays / bottom-right wrist camera")
     test_advantage_conditioning_and_recap_grpo(dataset_root)
     print("PASS advantage conditioning / RECAP replay / GRPO group step")
     print("all stack LeRobot tests passed")

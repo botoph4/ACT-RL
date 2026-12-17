@@ -84,7 +84,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--wrist-view-size",
         type=int,
-        default=192,
+        default=320,
         help="size of the live wrist-camera overlay; 0 disables it",
     )
     parser.add_argument("--headless", action="store_true")
@@ -109,6 +109,30 @@ def configure_viewer(viewer, camera: str) -> None:
         viewer.cam.elevation = -20.0
 
 
+def wrist_overlay_rect(viewport, requested_size: int, margin: int = 16):
+    """Create a square bottom-right rectangle fully inside the viewport."""
+    fit_size = max(
+        1,
+        min(int(viewport.width), int(viewport.height)) - 2 * margin,
+    )
+    overlay_size = max(1, min(int(requested_size), fit_size))
+    return mujoco.MjrRect(
+        max(margin, int(viewport.width) - overlay_size - margin),
+        margin,
+        overlay_size,
+        overlay_size,
+    )
+
+
+def resize_square_rgb(image: np.ndarray, size: int) -> np.ndarray:
+    """Exact square downsample without changing aspect ratio."""
+    if image.shape[0] == size and image.shape[1] == size:
+        return image
+    rows = np.linspace(0, image.shape[0] - 1, size).round().astype(np.int32)
+    cols = np.linspace(0, image.shape[1] - 1, size).round().astype(np.int32)
+    return image[np.ix_(rows, cols)]
+
+
 def sync_viewer(
     viewer,
     env: FrankaStackEnv,
@@ -123,46 +147,32 @@ def sync_viewer(
 ) -> None:
     if wrist_renderer is not None:
         wrist_rgb = wrist_renderer.render(env.data)
-        viewport = viewer.viewport
-        margin = 12
-        overlay_size = min(
+        image_rect = wrist_overlay_rect(
+            viewer.viewport,
             wrist_rgb.shape[0],
-            max(64, viewport.width - 2 * margin),
-            max(64, viewport.height - 2 * margin),
         )
-        if overlay_size < wrist_rgb.shape[0]:
-            step = max(1, wrist_rgb.shape[0] // overlay_size)
-            wrist_rgb = wrist_rgb[::step, ::step]
-            overlay_size = wrist_rgb.shape[0]
-        image_rect = mujoco.MjrRect(
-            max(margin, viewport.width - overlay_size - margin),
-            margin,
-            overlay_size,
-            overlay_size,
-        )
+        wrist_rgb = resize_square_rgb(wrist_rgb, int(image_rect.width))
         viewer.set_images((image_rect, wrist_rgb))
+    font = mujoco.mjtFontScale.mjFONTSCALE_100
     viewer.set_texts(
         [
             (
-                None,
-                None,
+                font,
+                mujoco.mjtGridPos.mjGRID_TOPLEFT,
                 f"policy: {policy}",
                 f"episode: {episode}/{episodes}  step: {steps}",
             ),
             (
-                None,
-                mujoco.mjtGridPos.mjGRID_TOPLEFT,
-                (
-                    f"progress actual={env.progress():.2f} "
-                    f"predicted={predicted_progress:.2f}"
-                ),
-                f"grasped: {env._grasped_name or 'none'}",
+                font,
+                mujoco.mjtGridPos.mjGRID_TOPRIGHT,
+                f"progress actual: {env.progress():.2f}",
+                f"predicted: {predicted_progress:.2f}",
             ),
             (
-                None,
+                font,
                 mujoco.mjtGridPos.mjGRID_BOTTOMLEFT,
+                f"grasped: {env._grasped_name or 'none'}",
                 f"success: {success}",
-                "",
             ),
         ]
     )
