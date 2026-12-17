@@ -44,16 +44,23 @@ def evaluate_policy(
     n_episodes: int,
     seed: int = 1000,
     exec_steps: int | None = None,
+    chunk_size: int | None = None,
     temporal_ensemble_coeff: float | None = None,
+    condition_on_progress: bool = False,
 ) -> dict[str, float]:
     """Run deterministic chunked inference and collect task/smoothness metrics."""
     if n_episodes < 1:
         return {}
 
     model = load_stack_model()
+    n_chunk = CHUNK if chunk_size is None else int(chunk_size)
     n_exec = EXEC if exec_steps is None else int(exec_steps)
-    if n_exec < 1 or n_exec > EXEC:
-        raise ValueError(f"exec_steps must be in [1, {EXEC}], got {n_exec}")
+    if n_chunk < 1:
+        raise ValueError(f"chunk_size must be positive, got {n_chunk}")
+    if n_exec < 1 or n_exec > n_chunk:
+        raise ValueError(
+            f"exec_steps must be in [1, {n_chunk}], got {n_exec}"
+        )
     successes = 0
     steps_all: list[int] = []
     success_steps: list[int] = []
@@ -91,7 +98,7 @@ def evaluate_policy(
             ensembler = (
                 ACTTemporalEnsembler(
                     float(temporal_ensemble_coeff),
-                    CHUNK,
+                    n_chunk,
                 )
                 if temporal_ensemble_coeff is not None
                 else None
@@ -110,7 +117,11 @@ def evaluate_policy(
                     IMAGE_KEY: image,
                     PROGRESS_KEY: torch.tensor([[env.progress()]], dtype=torch.float32),
                 }
-                policy_batch = raw_obs_to_policy_batch(raw_obs, device=device)
+                policy_batch = raw_obs_to_policy_batch(
+                    raw_obs,
+                    device=device,
+                    condition_on_progress=condition_on_progress,
+                )
                 if ensembler is not None:
                     predicted = mean_fn(policy_batch)
                     action_scaled = ensembler.update(predicted)
@@ -227,12 +238,20 @@ def load_stack_checkpoint(
     use_vae = bool(checkpoint_config.get("use_vae", True))
     env_state_dim = int(checkpoint_config.get("env_state_dim", 16))
     grasp_mode = str(checkpoint_config.get("grasp_mode", "kinematic"))
+    condition_on_progress = bool(
+        checkpoint_config.get("condition_on_progress", False)
+    )
+    chunk_size = int(checkpoint_config.get("chunk_size", CHUNK))
+    exec_horizon = int(checkpoint_config.get("exec_horizon", EXEC))
 
     policy_config = build_stack_act_config(
         device=str(device),
         image_size=image_size,
         use_env_state=use_env_state,
         env_state_dim=env_state_dim,
+        condition_on_progress=condition_on_progress,
+        chunk_size=chunk_size,
+        exec_horizon=exec_horizon,
         use_vae=use_vae,
     )
     policy = ACTPolicy(policy_config).to(device)
@@ -270,6 +289,7 @@ def load_stack_checkpoint(
             joint_max_deviation=float(rl_config.get("max_deviation", 0.006)),
             gripper_max_deviation=float(rl_config.get("gripper_max_deviation", 0.08)),
             num_advantage_classes=num_advantage_classes,
+            condition_on_progress=condition_on_progress,
         ).to(device)
         actor.load_state_dict(checkpoint["actor"])
         actor.eval()
@@ -291,6 +311,9 @@ def load_stack_checkpoint(
         "env_state_dim": env_state_dim,
         "include_yaw": env_state_dim > 16,
         "grasp_mode": grasp_mode,
+        "condition_on_progress": condition_on_progress,
+        "chunk_size": chunk_size,
+        "exec_horizon": exec_horizon,
         "use_env_state": use_env_state,
         "algorithm": algorithm,
         "num_advantage_classes": num_advantage_classes,

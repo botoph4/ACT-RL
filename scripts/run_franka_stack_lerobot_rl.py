@@ -112,6 +112,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--use-env-state", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--use-vae", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--condition-on-progress",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="append normalized progress and 4-way stage one-hot to ACT env input",
+    )
 
     parser.add_argument("--bc-epochs", type=int, default=30)
     parser.add_argument("--bc-batch", type=int, default=32)
@@ -242,6 +248,7 @@ def main() -> None:
         image_size=args.image_size,
         use_env_state=args.use_env_state,
         env_state_dim=env_state_dim,
+        condition_on_progress=args.condition_on_progress,
         use_vae=args.use_vae,
         learning_rate=args.bc_lr,
     )
@@ -308,6 +315,7 @@ def main() -> None:
         device=device,
         n_episodes=args.eval_episodes,
         seed=1000 + args.seed,
+        condition_on_progress=args.condition_on_progress,
     )
     print("baseline ACT:", baseline)
 
@@ -325,6 +333,7 @@ def main() -> None:
             "env_state_dim": env_state_dim,
             "include_yaw": env_state_dim > 16,
             "grasp_mode": args.grasp_mode,
+            "condition_on_progress": args.condition_on_progress,
             "chunk_size": CHUNK,
             "exec_horizon": EXEC,
             "robot_state_dim": ROBOT_STATE_DIM,
@@ -349,6 +358,7 @@ def main() -> None:
             joint_max_deviation=args.max_deviation,
             gripper_max_deviation=args.gripper_max_deviation,
             num_advantage_classes=3 if is_recap else 0,
+            condition_on_progress=args.condition_on_progress,
         )
         if args.init_actor_checkpoint is not None:
             previous = torch.load(args.init_actor_checkpoint, map_location=device)
@@ -405,6 +415,7 @@ def main() -> None:
                 behavior_loss_weight=args.behavior_weight,
                 smoothness_loss_weight=args.actor_smoothness_weight,
                 replay_capacity=args.replay_capacity,
+                condition_on_progress=args.condition_on_progress,
                 seed=args.seed,
             )
             demo_replay_count = trainer.add_demonstrations(
@@ -429,6 +440,7 @@ def main() -> None:
                 smoothness_loss_weight=args.actor_smoothness_weight,
                 actor_lr=args.actor_lr,
                 critic_lr=args.critic_lr,
+                condition_on_progress=args.condition_on_progress,
             )
 
         best_actor_state = {
@@ -446,6 +458,7 @@ def main() -> None:
                 device=device,
                 n_episodes=args.eval_episodes,
                 seed=1000 + args.seed,
+                condition_on_progress=args.condition_on_progress,
             )
             print(f"initial continued actor eval: {initial_actor_eval}")
             if selection_score(initial_actor_eval) > best_score:
@@ -519,6 +532,7 @@ def main() -> None:
                         device=device,
                         n_episodes=min(8, args.eval_episodes),
                         seed=1000 + args.seed,
+                        condition_on_progress=args.condition_on_progress,
                     )
                     print(f"interim ACT-RL eval: {interim}")
                     score = selection_score(interim)
@@ -542,6 +556,7 @@ def main() -> None:
             device=device,
             n_episodes=args.eval_episodes,
             seed=1000 + args.seed,
+            condition_on_progress=args.condition_on_progress,
         )
         if selection_score(last_eval) > best_score:
             best_eval = last_eval
@@ -568,6 +583,7 @@ def main() -> None:
             device=device,
             n_episodes=args.eval_episodes,
             seed=1000 + args.seed,
+            condition_on_progress=args.condition_on_progress,
         )
         print(f"single-pass ACT-RL eval: {single_pass_eval}")
         checkpoint["actor"] = actor.state_dict()

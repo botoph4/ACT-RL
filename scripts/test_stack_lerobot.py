@@ -45,6 +45,7 @@ from src.lerobot_stack_act import (
     raw_obs_to_policy_batch,
 )
 from src.stack_recap_grpo import StackRecapGRPOTrainer
+from src.stack_recovery import ScriptedRecoveryPlanner
 from src.stack_rl import FrankaStackWristVectorEnv, chunk_smoothness_loss
 
 
@@ -243,6 +244,41 @@ def test_act_rl_actor_smoke() -> None:
     accelerating = constant.clone()
     accelerating[:, :, :7] = torch.arange(8).view(1, 8, 1) ** 2
     assert float(chunk_smoothness_loss(accelerating)) > 0.0
+    progress_raw = {
+        OBS_STATE: torch.zeros(1, 8),
+        OBS_ENV_STATE: torch.zeros(1, 19),
+        IMAGE_KEY: torch.rand(1, 3, 64, 64),
+        PROGRESS_KEY: torch.tensor([[0.6]]),
+    }
+    progress_batch = raw_obs_to_policy_batch(
+        progress_raw,
+        device="cpu",
+        condition_on_progress=True,
+    )
+    assert progress_batch[OBS_ENV_STATE].shape == (1, 24)
+    assert torch.allclose(
+        progress_batch[OBS_ENV_STATE][0, -5:],
+        torch.tensor([0.6, 0.0, 0.0, 1.0, 0.0]),
+    )
+    env = FrankaStackEnv(
+        StackConfig(
+            randomize=True,
+            randomize_yaw=True,
+            include_yaw=True,
+            grasp_mode="contact",
+        ),
+        seed=23,
+    )
+    env.reset(seed=23)
+    planner = ScriptedRecoveryPlanner(env, chunk_size=8)
+    recovery = planner.action_chunk()
+    assert recovery.shape == (8, 8)
+    assert np.isfinite(recovery).all()
+    assert float(np.max(np.abs(np.diff(recovery[:, :7], axis=0)))) <= 0.0351
+    assert np.all(
+        (np.abs(recovery[:, 7]) < 1e-6)
+        | (np.abs(recovery[:, 7] - 0.04) < 1e-6)
+    )
 
     policy = ACTPolicy(build_stack_act_config("cpu", image_size=64, use_vae=False))
     policy.eval()

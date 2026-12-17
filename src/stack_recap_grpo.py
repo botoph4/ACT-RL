@@ -211,6 +211,7 @@ class StackRecapGRPOTrainer:
         seed: int = 0,
         env_state_dim: int | None = None,
         smoothness_loss_weight: float = 0.0,
+        condition_on_progress: bool = False,
     ):
         if getattr(actor, "num_advantage_classes", 0) < 3:
             raise ValueError(
@@ -234,6 +235,7 @@ class StackRecapGRPOTrainer:
         self.clip_eps = float(clip_eps)
         self.behavior_loss_weight = float(behavior_loss_weight)
         self.smoothness_loss_weight = float(smoothness_loss_weight)
+        self.condition_on_progress = bool(condition_on_progress)
         self.critic = StackCritic(
             input_dim=ROBOT_STATE_DIM + self.env_state_dim + 1,
             hidden=critic_hidden,
@@ -307,7 +309,11 @@ class StackRecapGRPOTrainer:
 
         for _ in range(self.horizon):
             obs_raw = _obs_numpy_to_raw(self.env.observe_batch(), self.device)
-            policy_batch = raw_obs_to_policy_batch(obs_raw, device=self.device)
+            policy_batch = raw_obs_to_policy_batch(
+                obs_raw,
+                device=self.device,
+                condition_on_progress=self.condition_on_progress,
+            )
             with torch.no_grad():
                 chunks, logp = self.actor.sample(
                     policy_batch,
@@ -419,7 +425,11 @@ class StackRecapGRPOTrainer:
         smoothness_losses: list[float] = []
         for _ in range(epochs):
             batch = self.replay.sample(batch_size, self.rng)
-            policy_batch = raw_obs_to_policy_batch(batch["obs"], device=self.device)
+            policy_batch = raw_obs_to_policy_batch(
+                batch["obs"],
+                device=self.device,
+                condition_on_progress=self.condition_on_progress,
+            )
             labels = batch["advantage_class"].to(self.device)
             actions = batch["actions"].to(self.device)
 
@@ -506,6 +516,7 @@ class StackRecapGRPOTrainer:
                     policy_batch = raw_obs_to_policy_batch(
                         obs_raw,
                         device=self.device,
+                        condition_on_progress=self.condition_on_progress,
                     )
                     with torch.no_grad():
                         chunks, logp = self.actor.sample(
@@ -592,6 +603,7 @@ class StackRecapGRPOTrainer:
                 policy_batch = raw_obs_to_policy_batch(
                     raw_mini,
                     device=self.device,
+                    condition_on_progress=self.condition_on_progress,
                 )
                 new_logp = self.actor.log_prob(
                     policy_batch,

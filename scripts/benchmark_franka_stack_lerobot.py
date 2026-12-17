@@ -131,6 +131,7 @@ def eval_checkpoint(
 ) -> dict[str, Any]:
     bundle = load_stack_checkpoint(checkpoint_path, device=device)
     include_yaw = bool(bundle["include_yaw"])
+    condition_on_progress = bool(bundle["condition_on_progress"])
     cfg = make_stack_config(
         include_yaw=include_yaw,
         randomize_yaw=args.randomize_yaw,
@@ -153,6 +154,9 @@ def eval_checkpoint(
             device=device,
             n_episodes=n_episodes,
             seed=seed,
+            exec_steps=int(bundle["exec_horizon"]),
+            chunk_size=int(bundle["chunk_size"]),
+            condition_on_progress=condition_on_progress,
         )
     actor = bundle["actor"]
     if actor is not None:
@@ -165,6 +169,9 @@ def eval_checkpoint(
             device=device,
             n_episodes=n_episodes,
             seed=seed,
+            exec_steps=int(bundle["exec_horizon"]),
+            chunk_size=int(bundle["chunk_size"]),
+            condition_on_progress=condition_on_progress,
         )
         actor.ref_mean_fn = None
         result["single_pass"] = evaluate_policy(
@@ -175,6 +182,9 @@ def eval_checkpoint(
             device=device,
             n_episodes=n_episodes,
             seed=seed,
+            exec_steps=int(bundle["exec_horizon"]),
+            chunk_size=int(bundle["chunk_size"]),
+            condition_on_progress=condition_on_progress,
         )
     return result
 
@@ -341,6 +351,7 @@ def main() -> None:
     policy = bundle["policy"]
     reference_mean = bundle["reference_mean"]
     progress_head = bundle["progress_head"]
+    condition_on_progress = bool(bundle["condition_on_progress"])
     image_size = int(bundle["image_size"])
     train_cfg = make_stack_config(
         include_yaw=include_yaw,
@@ -359,6 +370,7 @@ def main() -> None:
         device=train_device,
         n_episodes=eval_count_for_selection,
         seed=args.selection_seed,
+        condition_on_progress=condition_on_progress,
     )
     print("BC baseline (selection device):", baseline_train_device)
 
@@ -373,6 +385,7 @@ def main() -> None:
             "chunk_size": CHUNK,
             "exec_horizon": EXEC,
             "action_dim": ACTION_DIM,
+            "condition_on_progress": condition_on_progress,
         }
     )
     policy_state = {
@@ -410,6 +423,7 @@ def main() -> None:
             joint_max_deviation=args.max_deviation,
             gripper_max_deviation=args.gripper_max_deviation,
             num_advantage_classes=num_advantage_classes,
+            condition_on_progress=condition_on_progress,
         )
         train_env = FrankaStackWristVectorEnv(
             n_envs=args.n_envs,
@@ -431,6 +445,7 @@ def main() -> None:
                 smoothness_loss_weight=args.actor_smoothness_weight,
                 actor_lr=args.actor_lr,
                 critic_lr=args.critic_lr,
+                condition_on_progress=condition_on_progress,
             )
             demo_count = 0
         else:
@@ -446,6 +461,7 @@ def main() -> None:
                 behavior_loss_weight=args.behavior_weight,
                 smoothness_loss_weight=args.actor_smoothness_weight,
                 replay_capacity=args.replay_capacity,
+                condition_on_progress=condition_on_progress,
                 seed=args.seed,
             )
             if method in {"recap", "recap_grpo"}:
@@ -526,6 +542,7 @@ def main() -> None:
                         device=train_device,
                         n_episodes=eval_count_for_selection,
                         seed=args.selection_seed,
+                        condition_on_progress=condition_on_progress,
                     )
                     score = selection_score(interim)
                     print(

@@ -130,6 +130,7 @@ class StackPPOTrainer:
         value_coef: float = 0.5,
         env_state_dim: int | None = None,
         smoothness_loss_weight: float = 0.0,
+        condition_on_progress: bool = False,
     ):
         self.device = torch.device(device)
         self.actor = actor.to(self.device)
@@ -147,6 +148,7 @@ class StackPPOTrainer:
         self.behavior_loss_weight = float(behavior_loss_weight)
         self.value_coef = float(value_coef)
         self.smoothness_loss_weight = float(smoothness_loss_weight)
+        self.condition_on_progress = bool(condition_on_progress)
 
         self.critic = StackCritic(
             input_dim=ROBOT_STATE_DIM + self.env_state_dim + 1
@@ -190,7 +192,11 @@ class StackPPOTrainer:
 
         for _ in range(self.horizon):
             obs_t = obs_numpy_to_tensors(self.env.observe_batch(), self.device)
-            policy_batch = raw_obs_to_policy_batch(obs_t, device=self.device)
+            policy_batch = raw_obs_to_policy_batch(
+                obs_t,
+                device=self.device,
+                condition_on_progress=self.condition_on_progress,
+            )
 
             with torch.no_grad():
                 mean_scaled, ref_scaled = self._clamped_mean_and_reference(policy_batch)
@@ -281,7 +287,11 @@ class StackPPOTrainer:
                 ids = perm[i : i + batch_size]
                 mini_obs = {key: value[ids] for key, value in obs.items()}
                 if update_actor:
-                    policy_batch = raw_obs_to_policy_batch(mini_obs, device=self.device)
+                    policy_batch = raw_obs_to_policy_batch(
+                        mini_obs,
+                        device=self.device,
+                        condition_on_progress=self.condition_on_progress,
+                    )
                     raw_mean = self.actor.mean_raw(policy_batch)[:, : self.c]
                     mean = ref_mean[ids] + (raw_mean - ref_mean[ids]).clamp(
                         -self.actor.max_deviation, self.actor.max_deviation

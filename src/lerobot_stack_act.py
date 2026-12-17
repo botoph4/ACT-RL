@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import copy
 import math
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -39,14 +40,30 @@ PROGRESS_KEY = "observation.progress"
 ROBOT_STATE_DIM = 8  # 7 arm joints + finger opening
 ENV_STATE_DIM = 19  # gripper (3) + blocks (9) + target (3) + grasped (1) + yaws (3)
 ACTION_DIM = 8
-CHUNK = 8
-EXEC = 6
+CHUNK = int(os.environ.get("LEROBOT_STACK_CHUNK_SIZE", "8"))
+EXEC = int(os.environ.get("LEROBOT_STACK_EXEC_STEPS", "6"))
+if EXEC < 1 or EXEC > CHUNK:
+    raise ValueError(f"Invalid chunk/exec horizon: CHUNK={CHUNK}, EXEC={EXEC}")
 GRIPPER_SCALE = 25.0
+PROGRESS_CONDITION_DIM = 5  # normalized progress + 4 one-hot stages
+PROGRESS_STAGE_EDGES = (0.15, 0.45, 0.80)
 
 STATE_SCALE = torch.tensor([1.0] * 7 + [GRIPPER_SCALE], dtype=torch.float32)
 ACTION_SCALE = torch.tensor([1.0] * 7 + [GRIPPER_SCALE], dtype=torch.float32)
 IMAGE_MEAN = torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32).view(1, 3, 1, 1)
 IMAGE_STD = torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32).view(1, 3, 1, 1)
+
+
+def progress_stage_id(progress: float) -> int:
+    """Map task completion progress to green/red/blue/done stage index."""
+    value = float(np.clip(progress, 0.0, 1.0))
+    if value < PROGRESS_STAGE_EDGES[0]:
+        return 0
+    if value < PROGRESS_STAGE_EDGES[1]:
+        return 1
+    if value < PROGRESS_STAGE_EDGES[2]:
+        return 2
+    return 3
 
 
 def _cached_resnet18_weights() -> str | None:
@@ -59,23 +76,32 @@ def build_stack_act_config(
     image_size: int = 64,
     use_env_state: bool = True,
     env_state_dim: int = ENV_STATE_DIM,
+    condition_on_progress: bool = False,
     use_vae: bool = True,
     dim_model: int = 128,
     n_encoder_layers: int = 2,
     n_heads: int = 4,
     dim_feedforward: int = 512,
     learning_rate: float = 3e-4,
+    chunk_size: int = CHUNK,
+    exec_horizon: int = EXEC,
 ) -> ACTConfig:
     input_features = {
         OBS_STATE: PolicyFeature(FeatureType.STATE, (ROBOT_STATE_DIM,)),
         IMAGE_KEY: PolicyFeature(FeatureType.VISUAL, (3, image_size, image_size)),
     }
     if use_env_state:
-        input_features[OBS_ENV_STATE] = PolicyFeature(FeatureType.ENV, (env_state_dim,))
+        conditioned_dim = env_state_dim + (
+            PROGRESS_CONDITION_DIM if condition_on_progress else 0
+        )
+        input_features[OBS_ENV_STATE] = PolicyFeature(
+            FeatureType.ENV,
+            (conditioned_dim,),
+        )
     return ACTConfig(
         n_obs_steps=1,
-        chunk_size=CHUNK,
-        n_action_steps=EXEC,
+        chunk_size=int(chunk_size),
+        n_action_steps=int(exec_horizon),
         input_features=input_features,
         output_features={ACTION: PolicyFeature(FeatureType.ACTION, (ACTION_DIM,))},
         normalization_mapping={
@@ -117,6 +143,7 @@ def raw_obs_to_policy_batch(
     device: str | torch.device = "cpu",
     actions: Any | None = None,
     action_is_pad: Any | None = None,
+    condition_on_progress: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Convert recorded physical observations into the policy input domain."""
     state = _as_tensor(raw_obs[OBS_STATE], device).float().clone()
@@ -137,7 +164,33 @@ def raw_obs_to_policy_batch(
         OBS_IMAGES: [image],
     }
     if OBS_ENV_STATE in raw_obs and raw_obs[OBS_ENV_STATE] is not None:
-        batch[OBS_ENV_STATE] = _as_tensor(raw_obs[OBS_ENV_STATE], device).float()
+        env_state = _as_tensor(raw_obs[OBS_ENV_STATE], device).float()
+        if condition_on_progress:
+            progress = raw_obs.get(PROGRESS_KEY)
+            if progress is None:
+                raise ValueError(
+                    "PROGRESS_KEY is required when condition_on_progress=True"
+                )
+            progress = _as_tensor(progress, device).float().reshape(
+                env_state.shape[0],
+                1,
+            ).clamp(0.0, 1.0)
+            stage0 = progress < PROGRESS_STAGE_EDGES[0]
+            stage1 = (
+                (progress >= PROGRESS_STAGE_EDGES[0])
+                & (progress < PROGRESS_STAGE_EDGES[1])
+            )
+            stage2 = (
+                (progress >= PROGRESS_STAGE_EDGES[1])
+                & (progress < PROGRESS_STAGE_EDGES[2])
+            )
+            stage3 = progress >= PROGRESS_STAGE_EDGES[2]
+            stage_one_hot = torch.cat(
+                [stage0, stage1, stage2, stage3],
+                dim=-1,
+            ).float()
+            env_state = torch.cat([env_state, progress, stage_one_hot], dim=-1)
+        batch[OBS_ENV_STATE] = env_state
 
     if actions is not None:
         act = _as_tensor(actions, device).float().clone()
@@ -308,6 +361,7 @@ def _make_bc_batch(
     data: StackDatasetArrays,
     sample_ids: torch.Tensor,
     device: str | torch.device,
+    condition_on_progress: bool = False,
 ) -> dict[str, torch.Tensor]:
     starts = data.chunk_indices[sample_ids, 0]
     raw_obs = {
@@ -315,6 +369,8 @@ def _make_bc_batch(
         OBS_ENV_STATE: data.env_states[starts],
         IMAGE_KEY: data.images[starts].float() / 255.0,
     }
+    if condition_on_progress:
+        raw_obs[PROGRESS_KEY] = data.progress[starts]
     action_ids = data.chunk_indices[sample_ids]
     actions = data.actions[action_ids]
     action_is_pad = ~data.chunk_mask[sample_ids]
@@ -323,6 +379,7 @@ def _make_bc_batch(
         device=device,
         actions=actions,
         action_is_pad=action_is_pad,
+        condition_on_progress=condition_on_progress,
     )
 
 
@@ -330,12 +387,15 @@ def _make_dagger_batch(
     samples: DaggerSamples,
     sample_ids: torch.Tensor,
     device: str | torch.device,
+    condition_on_progress: bool = False,
 ) -> dict[str, torch.Tensor]:
     raw_obs = {
         OBS_STATE: samples.states[sample_ids],
         OBS_ENV_STATE: samples.env_states[sample_ids],
         IMAGE_KEY: samples.images[sample_ids].float() / 255.0,
     }
+    if condition_on_progress:
+        raw_obs[PROGRESS_KEY] = samples.progress[sample_ids]
     return raw_obs_to_policy_batch(
         raw_obs,
         device=device,
@@ -345,6 +405,7 @@ def _make_dagger_batch(
             dtype=torch.bool,
             device=device,
         ),
+        condition_on_progress=condition_on_progress,
     )
 
 
@@ -439,6 +500,12 @@ def train_bc(
 
     history: dict[str, list[float]] = {"l1": [], "kl": [], "raw_l1": []}
     n = data.sample_count
+    env_feature = getattr(policy.config, "env_state_feature", None)
+    condition_on_progress = bool(
+        env_feature is not None
+        and int(env_feature.shape[0])
+        == int(data.env_states.shape[1]) + PROGRESS_CONDITION_DIM
+    )
 
     for epoch in range(epochs):
         policy.train()
@@ -451,7 +518,12 @@ def train_bc(
             if max_batches_per_epoch is not None and batches >= max_batches_per_epoch:
                 break
             ids = perm[i : i + batch_size]
-            batch = _make_bc_batch(data, ids, device)
+            batch = _make_bc_batch(
+                data,
+                ids,
+                device,
+                condition_on_progress=condition_on_progress,
+            )
             l1_loss, raw_l1, kld_loss = _optimise_bc_batch(
                 policy,
                 optimizer,
@@ -475,7 +547,12 @@ def train_bc(
                 dagger_perm = torch.randperm(dagger_samples.sample_count)
                 for i in range(0, dagger_samples.sample_count, batch_size):
                     ids = dagger_perm[i : i + batch_size]
-                    batch = _make_dagger_batch(dagger_samples, ids, device)
+                    batch = _make_dagger_batch(
+                        dagger_samples,
+                        ids,
+                        device,
+                        condition_on_progress=condition_on_progress,
+                    )
                     l1_loss, raw_l1, kld_loss = _optimise_bc_batch(
                         policy,
                         optimizer,
@@ -533,6 +610,7 @@ class LeRobotWristChunkActor(nn.Module):
         joint_max_deviation: float = 0.01,
         gripper_max_deviation: float = 0.1,
         num_advantage_classes: int = 0,
+        condition_on_progress: bool = False,
     ):
         super().__init__()
         self.model = copy.deepcopy(policy.model).to(device)
@@ -543,6 +621,7 @@ class LeRobotWristChunkActor(nn.Module):
         if num_advantage_classes not in (0,) and num_advantage_classes < 3:
             raise ValueError("num_advantage_classes must be 0 or at least 3")
         self.num_advantage_classes = int(num_advantage_classes)
+        self.condition_on_progress = bool(condition_on_progress)
         if self.num_advantage_classes > 0:
             self.advantage_embedding = nn.Embedding(
                 self.num_advantage_classes,

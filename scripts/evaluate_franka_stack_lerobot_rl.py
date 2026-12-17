@@ -47,6 +47,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--episodes", type=int, default=16)
     parser.add_argument("--seed", type=int, default=1000)
+    parser.add_argument(
+        "--exec-steps",
+        type=int,
+        default=None,
+        help="override how many predicted actions are executed per chunk",
+    )
     parser.add_argument("--device", default="auto", choices=["auto", "cpu", "mps", "cuda"])
     parser.add_argument("--randomize", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument(
@@ -88,6 +94,11 @@ def main() -> None:
 
     policies = [item.strip() for item in args.policies.split(",") if item.strip()]
     results: dict[str, dict[str, float]] = {}
+    exec_steps = (
+        int(args.exec_steps)
+        if args.exec_steps is not None
+        else int(bundle["exec_horizon"])
+    )
     cfg = StackConfig(
         randomize=args.randomize,
         randomize_yaw=args.randomize_yaw and bundle["include_yaw"],
@@ -118,6 +129,9 @@ def main() -> None:
             device=device,
             n_episodes=args.episodes,
             seed=args.seed,
+            condition_on_progress=bundle["condition_on_progress"],
+            exec_steps=exec_steps,
+            chunk_size=bundle["chunk_size"],
         )
         results[policy_name] = metrics
         print(policy_name, metrics)
@@ -133,6 +147,10 @@ def main() -> None:
         "randomize_yaw": args.randomize_yaw and bundle["include_yaw"],
         "env_state_dim": bundle["env_state_dim"],
         "grasp_mode": bundle["grasp_mode"],
+        "condition_on_progress": bundle["condition_on_progress"],
+        "chunk_size": bundle["chunk_size"],
+        "exec_horizon": bundle["exec_horizon"],
+        "exec_steps_override": args.exec_steps,
         "image_size": bundle["image_size"],
         "results": results,
     }

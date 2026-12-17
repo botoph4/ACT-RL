@@ -216,6 +216,7 @@ def main() -> None:
     # Reuse one MjData so the passive viewer can read live simulator state
     # directly without cross-thread copies.
     env = FrankaStackEnv(cfg, seed=args.seed, model=model)
+    exec_horizon = int(bundle["exec_horizon"])
     viewer = None
     if not args.headless:
         try:
@@ -242,12 +243,12 @@ def main() -> None:
             )
 
             chunk = None
-            chunk_index = EXEC
+            chunk_index = exec_horizon
             predicted_progress = 0.0
             started = time.perf_counter()
             try:
                 while not done and steps < cfg.max_steps:
-                    if chunk is None or chunk_index >= EXEC:
+                    if chunk is None or chunk_index >= exec_horizon:
                         rgb = wrist_renderer.render(env.data)
                         image = (
                             torch.from_numpy(rgb.transpose(2, 0, 1)).float().unsqueeze(0)
@@ -267,9 +268,17 @@ def main() -> None:
                                 [[env.progress()]], dtype=torch.float32
                             ),
                         }
-                        policy_batch = raw_obs_to_policy_batch(raw_obs, device=device)
+                        policy_batch = raw_obs_to_policy_batch(
+                            raw_obs,
+                            device=device,
+                            condition_on_progress=bundle[
+                                "condition_on_progress"
+                            ],
+                        )
                         chunk = (
-                            unscale_actions(mean_fn(policy_batch)[0, :EXEC])
+                            unscale_actions(
+                                mean_fn(policy_batch)[0, :exec_horizon]
+                            )
                             .cpu()
                             .numpy()
                         )

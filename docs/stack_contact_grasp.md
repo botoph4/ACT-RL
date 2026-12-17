@@ -108,10 +108,11 @@
 
 - 真实接触改造与300条脚本数据均成功，脚本成功率300/300；
 - 数据扩展到300条使接触 BC 从0%提升到25%；
-- 当前最近邻 DAgger 实现完整但产生负结果，不能替代基于显式阶段状态机的专家；
+- 最初的最近邻 DAgger 产生负结果，不能替代基于显式阶段状态机的专家；
 - 强化平滑 RECAP 把成功率提高到31.25%，并将 jerk 降低32%–38%，证明 RL 能有效
   减少动作抖动；
-- 接触任务的最终瓶颈仍是长时程闭环成功率，需要更可靠的交互式专家重标或阶段残差策略。
+- 后续的连续恢复 DAgger、阶段条件与 12 步 chunk 实验将成功率推进到 65.63%，
+  成功局平均 768 步，关节命令 jerk 为 0.01033。
 
 ## 7. 失败诊断：下降走偏与抓错颜色
 
@@ -140,8 +141,77 @@
 状态，**progress 没有输入策略网络**。三个方块颜色位置又会在episode间随机排列，
 网络只能从当前几何和图像隐式猜测下一块，容易在失败/偏离状态下选错颜色。
 
-建议后续把归一化progress或one-hot目标阶段加入ACT输入，并重新训练；该改动尚未
-应用，因此当前结果不能声称已经解决颜色次序混淆。
+后续已经把归一化 progress 与 4 维阶段条件加入 ACT 输入并重新训练。仅增加输入
+并不会自动解决颜色次序混淆：旧失败样本继续训练时，progress 条件版的 16 局 CPU
+成功率仍为 31.25%。连续恢复 DAgger 与 12 步 chunk 组合后，颜色错抓显著减少，
+12 步策略在 32 局 CPU 评估中达到 65.63%；但仍非零失败，不能声称已经完全解决。
+
+## 8. 阶段条件、连续恢复 DAgger 与 12 步输出
+
+### 输入条件
+
+策略环境输入从 19 维扩展为 24 维，在原几何状态后追加：
+
+1. 裁剪到 `[0, 1]` 的归一化 `progress`；
+2. 四维 one-hot 阶段：`progress < 0.15` 抓绿块、`0.15–0.45` 抓红块、
+   `0.45–0.80` 抓蓝块、`>= 0.80` 已完成。
+
+当前离线评估使用环境的真实阶段标签。部署时不能假设该标签可知，需要接入已训练的
+progress 头或显式任务管理器；这也是当前结果相对真机部署仍需补齐的一步。
+
+### 连续恢复 DAgger
+
+旧实现只对失败状态做单一最近邻，或直接丢弃超过距离阈值的远状态。新实现把失败纠错
+分为两类：
+
+- 标准化距离不超过 2.5 的近状态：在相同子任务阶段内检索 3 个示教状态，按反距离
+  加权专家动作；
+- 远离示教的失败状态：从该状态启动脚本化 IK 恢复器，实际执行并记录一段连续的
+  80–96 步笛卡尔恢复轨迹，而不是只填一个孤立标签。恢复动作限制为每控制步最多
+  7.5 mm 平移与 2° 旋转；若夹错颜色，先回到空闲槽位释放，再规划当前阶段目标。
+
+恢复器是纠错信号生成器，不是承诺 100% 成功的通用专家求解器：快速闭环检查中
+3/4 个初始位姿能恢复成功，其余仍可能卡在蓝块堆叠。因此训练必须保留有效学生成功
+轨迹，并以成功率优先、jerk/progress 次优选择 checkpoint。
+
+### 动作输出与执行 horizon
+
+同一 8 步预测 chunk 只执行前 2/4/6/8 步的 8 局 CPU 对照为：
+
+| 每次执行步数 | 成功率 | 关节命令 jerk |
+| ---: | ---: | ---: |
+| 2 | 0.00% | 0.07023 |
+| 4 | 12.50% | 0.03548 |
+| 6 | 12.50% | 0.02750 |
+| 8 | 50.00% | 0.02599 |
+
+显著收益来自执行完整预测 chunk、减少重规划次数，而不是输出更多但只执行少数几步。
+进一步把模型输出长度从 8 步扩到 12 步；同一个 12 步模型在 16 局 CPU 评估中，
+只执行前 8 步为 31.25%，执行完整 12 步提升到 68.75%，jerk 从 0.02174 降到
+0.01296。这说明“预测更长”和“执行更长”必须同时匹配。
+
+### 统一 CPU 对照
+
+早期方案均为相同 16 个未见种子、每次执行 8 步：
+
+| 方案 | 成功率 | 关节命令 jerk | progress MAE |
+| --- | ---: | ---: | ---: |
+| 300 条接触示教 BC | 31.25% | 0.03405 | 0.11695 |
+| 改进 DAgger，无 progress 输入 | 50.00% | 0.02199 | 0.07251 |
+| progress 输入 + 旧 DAgger 数据 | 31.25% | 0.01715 | 0.13928 |
+| progress 输入 + 连续恢复 DAgger，8 步 chunk | 43.75% | 0.01723 | 0.09470 |
+
+12 步 chunk 的两个版本使用相同 32 个未见种子并执行完整 12 步：
+
+| 方案 | 成功率 | 关节命令 jerk | progress MAE | 成功局平均步数 |
+| --- | ---: | ---: | ---: | ---: |
+| 12 步示教微调 | 62.50% | 0.01407 | 0.06921 | 780.7 |
+| 12 步连续恢复 DAgger | **65.63%** | **0.01033** | **0.04699** | **767.6** |
+
+推荐 checkpoint：
+`results/franka/stack_contact_300/chunk12_recovery_dagger/checkpoint.pt`。
+该 checkpoint 记录 `chunk_size=12`、`exec_horizon=12` 和
+`condition_on_progress=true`。
 
 ### 可视化腕部相机
 
@@ -149,7 +219,7 @@
 使用的同机位画面；`--wrist-view-size 0` 可关闭，`--viewer-camera wrist` 可把主窗口
 切到腕部相机。
 
-## 8. 复现
+## 9. 复现
 
 ```bash
 cd /Users/xingchenli/Documents/dev/ACT-RL
@@ -160,6 +230,22 @@ python scripts/merge_franka_stack_datasets.py \
             results/franka/stack_contact_200_more/dataset \
   --output results/franka/stack_contact_300/dataset \
   --repo-id local/franka_stack_contact_300
+
+# 在统一 CPU 种子集上评估推荐 checkpoint
+KMP_DUPLICATE_LIB_OK=TRUE OMP_NUM_THREADS=1 \
+uv run --offline --project ../lerobot-v0.7 --with mujoco \
+  python scripts/evaluate_franka_stack_lerobot_rl.py \
+  --checkpoint results/franka/stack_contact_300/chunk12_recovery_dagger/checkpoint.pt \
+  --policies act --episodes 32 --seed 1000 --device cpu \
+  --exec-steps 12 \
+  --output results/franka/stack_contact_300/chunk12_recovery_dagger/eval_cpu_32.json
+
+# 在 MuJoCo 窗口中查看推理
+KMP_DUPLICATE_LIB_OK=TRUE OMP_NUM_THREADS=1 \
+uv run --offline --project ../lerobot-v0.7 --with mujoco \
+  mjpython scripts/view_franka_stack_lerobot_rl.py \
+  --checkpoint results/franka/stack_contact_300/chunk12_recovery_dagger/checkpoint.pt \
+  --policy act --episodes 3
 ```
 
 主要结果：
@@ -171,3 +257,6 @@ python scripts/merge_franka_stack_datasets.py \
 - `results/franka/stack_contact_300/rl_smooth/bc_eval_16.json`
 - `results/franka/stack_contact_300/rl_smooth_strong/eval_16.json`
 - `results/franka/stack_contact_300/rl_smooth_strong/checkpoint.pt`
+- `results/franka/stack_contact_300/progress_dagger_recovery_v2/eval_cpu_16.json`
+- `results/franka/stack_contact_300/chunk12_recovery_dagger/eval_cpu_32.json`
+- `results/franka/stack_contact_300/chunk12_recovery_dagger/checkpoint.pt`
