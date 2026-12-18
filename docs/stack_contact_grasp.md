@@ -362,6 +362,41 @@ MPS 选择集再次明显高估收益：GRPO 和 RECAP 在 MPS 上达到 87.5%�
 jerk 都下降；RECAP 也没有恢复成功率。因此随机背景场景继续推荐 `bc_aug8`，
 不采用这两个 RL actor。
 
+### 纯步数奖励：去掉 jerk / 加速度 / progress 项
+
+为验证“只优化最短时间”是否更好，在相同增强 ACT reference 和随机背景上设置：
+
+- `reward_time=1.0`，每控制步固定成本；
+- `success_bonus=2000`，成功必须优先于快速失败；
+- `reward_jerk=0`、`reward_qacc=0`、`reward_qvel=0`、`reward_progress=0`；
+- actor smoothness loss 为 0，行为先验权重降到 0.1，只保留结构稳定性。
+
+等价的目标是：成功时最大化 `2000 - 步数`，不再显式奖励平滑。
+
+第一次使用 `group_rollout_chunks=2` 时，每个 GRPO 候选只观察 24 步；候选都没有
+成功，时间成本完全相同，组内 advantage 为 0，因此不能检验时间目标。随后把候选
+完整 rollout 扩到 100 个 chunk（1200 步），使成功与否和完成步数进入组内 reward。
+结果如下：
+
+| 纯时间奖励方案 | MPS 32 局 | 成功局平均步数（MPS） | CPU 32 局 | 成功局平均步数（CPU） | jerk（CPU） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 增强 ACT reference | 68.75% | 813.0 | **68.75%** | **804.0** | **0.01126** |
+| GRPO，完整 episode 组 rollout | 87.50% | 824.7 | 68.75% | 804.0 | 0.01126 |
+| GRPO → RECAP clamped | 75.00% | 812.3 | 56.25% | 815.3 | 0.01336 |
+| GRPO → RECAP single-pass | 50.00% | 796.6 | 56.25% | 802.0 | 0.01305 |
+
+去掉 jerk 平滑后没有得到更短轨迹：CPU 32 局中没有超过 reference，RECAP actor 的
+成功率和 jerk 都明显变差。训练过程中曾在后续 MPS 中间轮观察到“成功率下降、成功
+轨迹缩短到约 766 步”的权衡，但 CPU 复核没有复现稳定速度收益。原因是纯时间与稀疏
+成功奖励缺少过程信号，GRPO 完整 episode 的组内优势仍很弱；RECAP 对 critic 和
+rollout 数量要求更高，10 轮不足以形成稳定提速。
+
+因此当前推荐不变：
+
+- 随机背景分布：使用随机背景 + 图像增强的 `bc_aug8`（63% 盲测）；
+- 原始固定背景分布：使用 97% 的连续恢复 DAgger 模型；
+- 纯步数 RL actor 仅保留为负结果检查点。
+
 ### 可视化腕部相机
 
 原生 MuJoCo viewer 右下角显示实时腕部相机画中画，默认 **320×320**，直接显示策略
@@ -439,3 +474,5 @@ uv run --offline --project ../lerobot-v0.7 --with mujoco \
 - `results/franka/stack_contact_500_random_bg/bc_aug8/checkpoint.pt`
 - `results/franka/stack_contact_500_random_bg/grpo/eval_cpu_100_random_bg_seed7000.json`
 - `results/franka/stack_contact_500_random_bg/grpo_recap/eval_cpu_100_random_bg_seed7000.json`
+- `results/franka/stack_contact_500_random_bg/grpo_time_only_full/eval_cpu_32.json`
+- `results/franka/stack_contact_500_random_bg/grpo_time_only_full_recap/eval_cpu_32.json`
