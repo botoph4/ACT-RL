@@ -61,6 +61,7 @@ from src.lerobot_stack_act import (
 from src.lerobot_stack_eval import evaluate_policy, selection_score
 from src.stack_recap_grpo import StackRecapGRPOTrainer
 from src.stack_rl import FrankaStackWristVectorEnv, StackPPOTrainer
+from src.stack_image_augment import ImageAugmentConfig
 
 
 def set_seed(seed: int) -> None:
@@ -79,6 +80,7 @@ def rl_config_from_args(
         include_yaw=env_state_dim > 16,
         require_grasp_alignment=env_state_dim > 16,
         grasp_mode=args.grasp_mode,
+        randomize_background=args.randomize_background,
         reward_time=args.reward_time,
         reward_jerk=args.reward_jerk,
         reward_joint_jerk=args.reward_joint_jerk,
@@ -117,6 +119,24 @@ def parse_args() -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="append normalized progress and 4-way stage one-hot to ACT env input",
+    )
+    parser.add_argument(
+        "--randomize-background",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="randomize floor/background colour per episode",
+    )
+    parser.add_argument(
+        "--image-augment",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="apply wrist-camera viewpoint and photometric augmentation while training",
+    )
+    parser.add_argument(
+        "--image-augment-strength",
+        type=float,
+        default=1.0,
+        help="scale all camera augmentation limits; 1.0 is the default range",
     )
 
     parser.add_argument("--bc-epochs", type=int, default=30)
@@ -242,6 +262,11 @@ def main() -> None:
         f"chunks={data.sample_count} fps={data.fps} image={data.image_size}"
     )
     env_state_dim = int(data.env_states.shape[1])
+    image_augment_config = (
+        ImageAugmentConfig().scaled(args.image_augment_strength)
+        if args.image_augment
+        else None
+    )
 
     policy_config = build_stack_act_config(
         device=device,
@@ -271,6 +296,7 @@ def main() -> None:
             learning_rate=args.bc_lr,
             max_batches_per_epoch=args.max_batches,
             critical_weight=args.bc_critical_weight,
+            image_augment=image_augment_config,
         )
         print(f"BC finished in {time.time() - started:.1f}s")
     else:
@@ -334,6 +360,13 @@ def main() -> None:
             "include_yaw": env_state_dim > 16,
             "grasp_mode": args.grasp_mode,
             "condition_on_progress": args.condition_on_progress,
+            "randomize_background": args.randomize_background,
+            "image_augment": args.image_augment,
+            "image_augment_config": (
+                image_augment_config.to_dict()
+                if image_augment_config is not None
+                else None
+            ),
             "chunk_size": CHUNK,
             "exec_horizon": EXEC,
             "robot_state_dim": ROBOT_STATE_DIM,

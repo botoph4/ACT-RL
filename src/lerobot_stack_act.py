@@ -33,6 +33,8 @@ from lerobot.policies.act.configuration_act import ACTConfig
 from lerobot.policies.act.modeling_act import ACTPolicy
 from lerobot.utils.constants import ACTION, OBS_ENV_STATE, OBS_IMAGES, OBS_STATE
 
+from .stack_image_augment import ImageAugmentConfig, augment_wrist_images
+
 
 IMAGE_KEY = "observation.images.wrist"
 PROGRESS_KEY = "observation.progress"
@@ -362,12 +364,16 @@ def _make_bc_batch(
     sample_ids: torch.Tensor,
     device: str | torch.device,
     condition_on_progress: bool = False,
+    image_augment: ImageAugmentConfig | None = None,
 ) -> dict[str, torch.Tensor]:
     starts = data.chunk_indices[sample_ids, 0]
+    images = data.images[starts].float() / 255.0
+    if image_augment is not None:
+        images = augment_wrist_images(images, image_augment)
     raw_obs = {
         OBS_STATE: data.states[starts],
         OBS_ENV_STATE: data.env_states[starts],
-        IMAGE_KEY: data.images[starts].float() / 255.0,
+        IMAGE_KEY: images,
     }
     if condition_on_progress:
         raw_obs[PROGRESS_KEY] = data.progress[starts]
@@ -388,11 +394,15 @@ def _make_dagger_batch(
     sample_ids: torch.Tensor,
     device: str | torch.device,
     condition_on_progress: bool = False,
+    image_augment: ImageAugmentConfig | None = None,
 ) -> dict[str, torch.Tensor]:
+    images = samples.images[sample_ids].float() / 255.0
+    if image_augment is not None:
+        images = augment_wrist_images(images, image_augment)
     raw_obs = {
         OBS_STATE: samples.states[sample_ids],
         OBS_ENV_STATE: samples.env_states[sample_ids],
-        IMAGE_KEY: samples.images[sample_ids].float() / 255.0,
+        IMAGE_KEY: images,
     }
     if condition_on_progress:
         raw_obs[PROGRESS_KEY] = samples.progress[sample_ids]
@@ -468,6 +478,7 @@ def train_bc(
     critical_weight: float = 4.0,
     dagger_samples: DaggerSamples | None = None,
     dagger_repeat: int = 1,
+    image_augment: ImageAugmentConfig | None = None,
 ) -> dict[str, list[float]]:
     """Behavior-clone ACT, emphasizing grasp/release alignment chunks."""
     optimizer = torch.optim.AdamW(
@@ -523,6 +534,7 @@ def train_bc(
                 ids,
                 device,
                 condition_on_progress=condition_on_progress,
+                image_augment=image_augment,
             )
             l1_loss, raw_l1, kld_loss = _optimise_bc_batch(
                 policy,
@@ -552,6 +564,7 @@ def train_bc(
                         ids,
                         device,
                         condition_on_progress=condition_on_progress,
+                        image_augment=image_augment,
                     )
                     l1_loss, raw_l1, kld_loss = _optimise_bc_batch(
                         policy,

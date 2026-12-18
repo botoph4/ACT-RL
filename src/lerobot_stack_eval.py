@@ -241,6 +241,10 @@ def load_stack_checkpoint(
     condition_on_progress = bool(
         checkpoint_config.get("condition_on_progress", False)
     )
+    randomize_background = bool(
+        checkpoint_config.get("randomize_background", False)
+    )
+    image_augment = bool(checkpoint_config.get("image_augment", False))
     chunk_size = int(checkpoint_config.get("chunk_size", CHUNK))
     exec_horizon = int(checkpoint_config.get("exec_horizon", EXEC))
 
@@ -312,6 +316,8 @@ def load_stack_checkpoint(
         "include_yaw": env_state_dim > 16,
         "grasp_mode": grasp_mode,
         "condition_on_progress": condition_on_progress,
+        "randomize_background": randomize_background,
+        "image_augment": image_augment,
         "chunk_size": chunk_size,
         "exec_horizon": exec_horizon,
         "use_env_state": use_env_state,

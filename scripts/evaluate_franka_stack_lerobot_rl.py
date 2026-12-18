@@ -56,6 +56,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device", default="auto", choices=["auto", "cpu", "mps", "cuda"])
     parser.add_argument("--randomize", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument(
+        "--randomize-background",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="override checkpoint training background-randomization setting",
+    )
+    parser.add_argument(
         "--randomize-yaw",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -105,6 +111,11 @@ def main() -> None:
         include_yaw=bundle["include_yaw"],
         require_grasp_alignment=bundle["include_yaw"],
         grasp_mode=bundle["grasp_mode"],
+        randomize_background=(
+            bool(bundle["randomize_background"])
+            if args.randomize_background is None
+            else bool(args.randomize_background)
+        ),
     )
     for policy_name in policies:
         if policy_name == "act":
@@ -148,6 +159,7 @@ def main() -> None:
         "env_state_dim": bundle["env_state_dim"],
         "grasp_mode": bundle["grasp_mode"],
         "condition_on_progress": bundle["condition_on_progress"],
+        "randomize_background": cfg.randomize_background,
         "chunk_size": bundle["chunk_size"],
         "exec_horizon": bundle["exec_horizon"],
         "exec_steps_override": args.exec_steps,

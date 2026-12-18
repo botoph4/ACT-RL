@@ -31,6 +31,16 @@ WRIST_CAMERA_POS = (0.055, 0.0, 0.035)
 WRIST_CAMERA_QUAT = (0.191519, 0.680676, 0.680676, 0.191519)
 WRIST_CAMERA_FOVY = 75.0
 
+# Muted background colours deliberately avoid the red/green/blue block colours.
+DEFAULT_BACKGROUND_COLORS: tuple[tuple[float, float, float, float], ...] = (
+    (0.20, 0.30, 0.43, 1.0),
+    (0.40, 0.35, 0.29, 1.0),
+    (0.17, 0.35, 0.33, 1.0),
+    (0.34, 0.28, 0.40, 1.0),
+    (0.43, 0.42, 0.38, 1.0),
+    (0.28, 0.35, 0.25, 1.0),
+)
+
 
 @dataclass
 class StackConfig:
@@ -61,6 +71,11 @@ class StackConfig:
     # false preserves the original fixed-orientation layout for old scripts.
     randomize_yaw: bool = False
     yaw_range: tuple[float, float] = (-math.pi, math.pi)
+    # Randomize the floor/background colour independently for every episode.
+    randomize_background: bool = False
+    background_colors: tuple[tuple[float, float, float, float], ...] = (
+        DEFAULT_BACKGROUND_COLORS
+    )
     # When False, observation.environment_state keeps the legacy 16-D schema.
     include_yaw: bool = True
     # A square has four equivalent grasp orientations separated by pi/2.
@@ -168,6 +183,8 @@ class FrankaStackEnv:
         self._left_pad = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "left_finger_pad")
         self._right_pad = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "right_finger_pad")
         self._floor_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "floor")
+        self._floor_original_rgba = self.model.geom_rgba[self._floor_id].copy()
+        self._current_background_rgba = self._floor_original_rgba.copy()
         self._gripper_site_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, "gripper")
         # Kinematic suction: when a block is grasped, its pose is overridden
         # every step to follow the gripper rigidly (no contact solver involved).
@@ -195,6 +212,7 @@ class FrankaStackEnv:
     def reset(self, seed: int | None = None) -> np.ndarray:
         if seed is not None:
             self.rng = np.random.default_rng(seed)
+        self._apply_background()
         self.data.qpos[:] = self.home_qpos
         # Optionally shuffle which colour occupies which slot and add jitter.
         # For the BC-vs-RL baseline we keep a fixed, collision-free layout.
@@ -244,6 +262,33 @@ class FrankaStackEnv:
         self._prev_joint_acc = np.zeros(7, dtype=np.float64)
         return self.observe()
 
+    def _apply_background(
+        self,
+        color: tuple[float, float, float, float] | None = None,
+    ) -> None:
+        """Set floor/background colour without perturbing dynamics."""
+        if color is None:
+            if not self.cfg.randomize_background:
+                return
+            colors = np.asarray(self.cfg.background_colors, dtype=np.float64)
+            if colors.ndim != 2 or colors.shape[0] == 0 or colors.shape[1] != 4:
+                raise ValueError(
+                    "background_colors must be a non-empty list of RGBA tuples"
+                )
+            selected = colors[int(self.rng.integers(0, colors.shape[0]))]
+        else:
+            selected = np.asarray(color, dtype=np.float64)
+        if selected.shape != (4,):
+            raise ValueError(
+                f"background colour must have shape (4,), got {selected.shape}"
+            )
+        # The stock scene uses a textured material on the floor. Clearing the
+        # material makes geom_rgba authoritative and produces clear per-episode
+        # visual diversity without changing contacts or object appearance.
+        self.model.geom_matid[self._floor_id] = -1
+        self.model.geom_rgba[self._floor_id] = selected
+        self._current_background_rgba = selected.copy()
+
     def snapshot(self) -> dict[str, object]:
         """Capture the complete simulator and controller state for GRPO."""
         data = mujoco.MjData(self.model)
@@ -271,6 +316,7 @@ class FrankaStackEnv:
             "contact_streak": {
                 name: int(value) for name, value in self._contact_streak.items()
             },
+            "background_rgba": self._current_background_rgba.copy(),
         }
 
     def restore(self, state: dict[str, object]) -> None:
@@ -302,6 +348,13 @@ class FrankaStackEnv:
         self._contact_streak = {
             name: int(saved_streak.get(name, 0)) for name in CUBE_NAMES
         }
+        saved_background = state.get("background_rgba")
+        if (
+            self.cfg.randomize_background
+            and isinstance(saved_background, np.ndarray)
+            and saved_background.shape == (4,)
+        ):
+            self._apply_background(tuple(saved_background.tolist()))
 
     def cube_pos(self, name: str) -> np.ndarray:
         return self.data.body(name).xpos.copy()

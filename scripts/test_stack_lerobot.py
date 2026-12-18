@@ -48,6 +48,7 @@ from src.lerobot_stack_act import (
 from src.stack_recap_grpo import StackRecapGRPOTrainer
 from src.stack_recovery import ScriptedRecoveryPlanner
 from src.stack_rl import FrankaStackWristVectorEnv, chunk_smoothness_loss
+from src.stack_image_augment import ImageAugmentConfig, augment_wrist_images
 from scripts.view_franka_stack_lerobot_rl import (
     resize_square_rgb,
     sync_viewer,
@@ -369,6 +370,53 @@ def test_viewer_overlay_layout() -> None:
     }
 
 
+def test_background_and_image_augmentation() -> None:
+    palette = (
+        (0.15, 0.25, 0.45, 1.0),
+        (0.45, 0.35, 0.20, 1.0),
+        (0.20, 0.42, 0.30, 1.0),
+        (0.38, 0.22, 0.38, 1.0),
+    )
+    env = FrankaStackEnv(
+        StackConfig(
+            randomize=True,
+            randomize_yaw=True,
+            include_yaw=True,
+            grasp_mode="contact",
+            randomize_background=True,
+            background_colors=palette,
+        ),
+        seed=0,
+    )
+    env.reset(seed=0)
+    first_color = env.model.geom_rgba[env._floor_id].copy()
+    seen = {tuple(np.round(first_color, 6).tolist())}
+    for seed in range(1, 12):
+        env.reset(seed=seed)
+        seen.add(
+            tuple(
+                np.round(env.model.geom_rgba[env._floor_id], 6).tolist()
+            )
+        )
+    assert len(seen) >= 2
+    snapshot = env.snapshot()
+    saved_color = env.model.geom_rgba[env._floor_id].copy()
+    env.reset(seed=999)
+    env.restore(snapshot)
+    assert np.allclose(env.model.geom_rgba[env._floor_id], saved_color)
+
+    torch.manual_seed(7)
+    images = torch.rand(4, 3, 64, 64)
+    config = ImageAugmentConfig().scaled(1.0)
+    augmented = augment_wrist_images(images, config)
+    assert augmented.shape == images.shape
+    assert torch.isfinite(augmented).all()
+    assert float(augmented.min()) >= 0.0 and float(augmented.max()) <= 1.0
+    assert not torch.allclose(augmented, images, atol=1e-4)
+    assert float((augmented - images).abs().mean()) < 0.35
+    assert augment_wrist_images(images, None) is images
+
+
 def test_advantage_conditioning_and_recap_grpo(dataset_root: Path) -> None:
     policy = ACTPolicy(build_stack_act_config("cpu", image_size=64, use_vae=False))
     policy.eval()
@@ -468,6 +516,8 @@ def main() -> None:
     print("PASS ACT-RL actor forward / backward")
     test_viewer_overlay_layout()
     print("PASS non-overlapping viewer overlays / bottom-right wrist camera")
+    test_background_and_image_augmentation()
+    print("PASS per-episode background randomization / wrist image augmentation")
     test_advantage_conditioning_and_recap_grpo(dataset_root)
     print("PASS advantage conditioning / RECAP replay / GRPO group step")
     print("all stack LeRobot tests passed")

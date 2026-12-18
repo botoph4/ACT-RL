@@ -153,6 +153,12 @@ def parse_args() -> argparse.Namespace:
         default=True,
         help="sample each block's yaw uniformly around world z every episode",
     )
+    parser.add_argument(
+        "--randomize-background",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="choose a different muted floor/background colour for every episode",
+    )
     parser.add_argument("--yaw-min", type=float, default=-math.pi)
     parser.add_argument("--yaw-max", type=float, default=math.pi)
     parser.add_argument(
@@ -188,6 +194,7 @@ def main() -> None:
     cfg = StackConfig(
         randomize=args.randomize,
         randomize_yaw=args.randomize_yaw,
+        randomize_background=args.randomize_background,
         include_yaw=True,
         grasp_mode=args.grasp_mode,
         yaw_range=(args.yaw_min, args.yaw_max),
@@ -326,6 +333,11 @@ def main() -> None:
         "grasp_mode": cfg.grasp_mode,
         "randomize": args.randomize,
         "randomize_yaw": args.randomize_yaw,
+        "randomize_background": args.randomize_background,
+        "background_colors": [
+            [float(component) for component in color]
+            for color in cfg.background_colors
+        ],
         "yaw_range_rad": [args.yaw_min, args.yaw_max],
         "env_state_dim": ENV_STATE_DIM,
         "grasp_alignment_tol_rad": math.radians(args.grasp_alignment_tol_deg),

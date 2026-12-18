@@ -307,6 +307,40 @@ BC 同为 41%；主要改善是 progress MAE（0.1094→0.0730）。随后 RECAP
 但仍远低于含闭环专家纠正的 DAgger 路线（97%）。MPS 选择集曾给出 RECAP
 87.5%，CPU 盲测未复现，因此不采用 MPS 数字作最终结论。
 
+### 随机背景 + 腕部相机图像增强
+
+为了降低策略对固定棋盘背景、固定照度和固定像素位置的依赖，重新采集了一版
+500 条示教：
+
+- 每个 episode 从 6 种低饱和背景色中独立选择一种，颜色避开红/绿/蓝方块；
+- 共 500 episodes、407,717 帧、40 Hz，500/500 成功、1500/1500 夹取对齐；
+- 与原数据集相同的随机槽位、抖动和 yaw 范围，但不混入旧的固定背景数据。
+
+从随机初始化训练 8 个 epoch 的 12 步 ACT，训练阶段开启腕部图像增强：
+
+- 几何：±6° 旋转、±3.5% 平移、0.94–1.06 缩放；
+- 光照：亮度/对比度 ±15%、饱和度 ±12%、gamma ±8%；
+- 退化：25% 概率轻微模糊、30% 概率高斯噪声；
+- 验证和推理使用未增强图像；checkpoint 保存完整增强配置。
+
+增强模型训练后 `raw_l1=0.00698`；固定背景无增强版本为 0.00611。视觉扰动带来
+轻微监督误差上升，但闭环结果在随机背景分布上显著改善：
+
+| 模型 / 评估背景 | CPU 32 局 | CPU 100 局盲测 | jerk（100 局） | progress MAE（100 局） |
+| --- | ---: | ---: | ---: | ---: |
+| 旧 pure-500 ACT，原固定背景 | 34.38% | 41% | 0.03084 | 0.1094 |
+| 旧 pure-500 ACT，随机背景 | 0% | 0% | 0.12342 | 0.3256 |
+| **新增强 ACT，随机背景** | **68.75%** | **63%** | **0.01188** | **0.0780** |
+| 新增强 ACT，原固定棋盘背景 | 0% | 未测 | — | — |
+
+新模型只从随机背景和增强图像学习，随机背景盲测从旧模型的 0% 提升到 **63%**。
+它没有学到原始棋盘纹理：固定原背景评估为 0/32，说明当前两种背景分布几乎没有
+重叠。若部署要同时覆盖原始棋盘和新背景，下一版应把原始棋盘纹理作为一个显式背景
+模式加入随机分布，而不是只用纯色背景替换纹理。
+
+随机背景模型 checkpoint：
+`results/franka/stack_contact_500_random_bg/bc_aug8/checkpoint.pt`。
+
 ### 可视化腕部相机
 
 原生 MuJoCo viewer 右下角显示实时腕部相机画中画，默认 **320×320**，直接显示策略
@@ -378,3 +412,7 @@ uv run --offline --project ../lerobot-v0.7 --with mujoco \
 - `results/franka/stack_contact_500/pure500_act_bc8/eval_cpu_100_seed7000.json`
 - `results/franka/stack_contact_500/pure500_grpo/eval_cpu_100_seed7000.json`
 - `results/franka/stack_contact_500/pure500_grpo_recap/eval_cpu_100_seed7000.json`
+- `results/franka/stack_contact_500_random_bg/dataset/meta/info.json`
+- `results/franka/stack_contact_500_random_bg/bc_aug8/eval_cpu_32_random_bg.json`
+- `results/franka/stack_contact_500_random_bg/bc_aug8/eval_cpu_100_random_bg_seed7000.json`
+- `results/franka/stack_contact_500_random_bg/bc_aug8/checkpoint.pt`

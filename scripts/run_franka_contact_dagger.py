@@ -54,6 +54,7 @@ from src.lerobot_stack_act import (
     unscale_actions,
 )
 from src.stack_recovery import ScriptedRecoveryPlanner
+from src.stack_image_augment import ImageAugmentConfig
 
 
 def parse_args() -> argparse.Namespace:
@@ -103,6 +104,13 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="reuse a saved dagger_round_*.pt instead of collecting round 1",
     )
+    parser.add_argument(
+        "--image-augment",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="apply wrist-camera viewpoint and photometric augmentation while training",
+    )
+    parser.add_argument("--image-augment-strength", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto")
     return parser.parse_args()
@@ -340,6 +348,7 @@ def collect_dagger_round(
     image_size: int,
     device: str | torch.device,
     condition_on_progress: bool,
+    randomize_background: bool,
     max_neighbor_distance: float,
     recovery_steps: int,
     exec_steps: int,
@@ -351,6 +360,7 @@ def collect_dagger_round(
         include_yaw=True,
         require_grasp_alignment=True,
         grasp_mode="contact",
+        randomize_background=randomize_background,
     )
     policy.eval()
     states, envs, images, actions, progress = [], [], [], [], []
@@ -572,6 +582,11 @@ def main() -> None:
     if device == "cpu":
         torch.set_num_threads(1)
     print(f"device={device}")
+    image_augment_config = (
+        ImageAugmentConfig().scaled(args.image_augment_strength)
+        if args.image_augment
+        else None
+    )
 
     args.output.mkdir(parents=True, exist_ok=True)
     print(f"loading base demonstrations: {args.dataset}")
@@ -595,6 +610,9 @@ def main() -> None:
         )
     condition_on_progress = bool(
         checkpoint_config.get("condition_on_progress", False)
+    )
+    randomize_background = bool(
+        checkpoint_config.get("randomize_background", False)
     )
     index = DemoNearestIndex(
         data,
@@ -649,6 +667,7 @@ def main() -> None:
                 image_size=args.image_size,
                 device=device,
                 condition_on_progress=condition_on_progress,
+                randomize_background=randomize_background,
                 max_neighbor_distance=args.max_neighbor_distance,
                 recovery_steps=args.recovery_steps,
                 exec_steps=checkpoint_exec,
@@ -681,6 +700,7 @@ def main() -> None:
             critical_weight=args.critical_weight,
             dagger_samples=dagger_samples,
             dagger_repeat=args.dagger_repeat,
+            image_augment=image_augment_config,
         )
 
         checkpoint = torch.load(args.init_checkpoint, map_location="cpu")
@@ -695,6 +715,13 @@ def main() -> None:
             "include_yaw": True,
             "grasp_mode": "contact",
             "condition_on_progress": condition_on_progress,
+            "randomize_background": randomize_background,
+            "image_augment": args.image_augment,
+            "image_augment_config": (
+                image_augment_config.to_dict()
+                if image_augment_config is not None
+                else None
+            ),
             "chunk_size": CHUNK,
             "exec_horizon": checkpoint_exec,
         }
@@ -726,6 +753,7 @@ def main() -> None:
                     randomize_yaw=True,
                     include_yaw=True,
                     grasp_mode="contact",
+                    randomize_background=randomize_background,
                 ),
                 image_size=args.image_size,
                 device=device,
