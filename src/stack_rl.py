@@ -45,7 +45,8 @@ class FrankaStackWristVectorEnv(FrankaStackVectorEnv):
         super().__init__(n_envs=n_envs, config=config, seed=seed)
         self.image_size = int(image_size)
         self.renderers = [
-            WristCameraRenderer(self.model, size=self.image_size) for _ in range(self.n)
+            WristCameraRenderer(model, size=self.image_size)
+            for model in self.models
         ]
 
     def observe_batch(self) -> dict[str, np.ndarray]:

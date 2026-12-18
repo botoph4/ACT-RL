@@ -416,6 +416,36 @@ def test_background_and_image_augmentation() -> None:
     assert float((augmented - images).abs().mean()) < 0.35
     assert augment_wrist_images(images, None) is images
 
+    vector = FrankaStackWristVectorEnv(
+        n_envs=3,
+        config=StackConfig(
+            randomize=True,
+            randomize_yaw=True,
+            include_yaw=True,
+            grasp_mode="contact",
+            randomize_background=True,
+            background_colors=palette,
+        ),
+        seed=17,
+        image_size=32,
+    )
+    try:
+        vector_colors = {
+            tuple(
+                np.round(
+                    env.model.geom_rgba[env._floor_id],
+                    6,
+                ).tolist()
+            )
+            for env in vector.envs
+        }
+        assert len(vector_colors) >= 2
+        rendered = vector.observe_batch()[IMAGE_KEY]
+        assert rendered.shape == (3, 3, 32, 32)
+        assert rendered.dtype == np.uint8
+    finally:
+        vector.close()
+
 
 def test_advantage_conditioning_and_recap_grpo(dataset_root: Path) -> None:
     policy = ACTPolicy(build_stack_act_config("cpu", image_size=64, use_vae=False))

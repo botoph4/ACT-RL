@@ -341,6 +341,27 @@ BC 同为 41%；主要改善是 progress MAE（0.1094→0.0730）。随后 RECAP
 随机背景模型 checkpoint：
 `results/franka/stack_contact_500_random_bg/bc_aug8/checkpoint.pt`。
 
+### 增强 ACT 接入顺序 GRPO → RECAP
+
+以随机背景 + 图像增强的 pure-500 ACT 为冻结 reference，按同样顺序训练：
+第一阶段关闭 RECAP、仅 GRPO；第二阶段从 GRPO actor 初始化、关闭 GRPO、仅
+RECAP。RL 向量环境中每个并行 worker 使用独立 MuJoCo model 和腕部 renderer，
+确保 4 个环境的背景颜色不会互相覆盖；全程不使用 DAgger。
+
+训练设备 32 局选择集和 CPU 100 局随机背景盲测如下：
+
+| 方案 | MPS 32 局 | CPU 32 局 | CPU 100 局盲测 | jerk（100 局） | progress MAE（100 局） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 增强 ACT reference | 68.75% | 68.75% | **63%** | **0.01188** | **0.0780** |
+| ACT → GRPO | **87.50%** | 65.63% | 56% | 0.01293 | 0.0957 |
+| ACT → GRPO → RECAP clamped | **87.50%** | 53.13% | 56% | 0.01304 | 0.1367 |
+| ACT → GRPO → RECAP single-pass | 62.50% | 62.50% | 58% | 0.01295 | 0.1287 |
+
+MPS 选择集再次明显高估收益：GRPO 和 RECAP 在 MPS 上达到 87.5%，但 CPU 盲测
+都低于未做 RL 的增强 ACT。GRPO 在 MPS 上 jerk 有改善，但 CPU 盲测成功率和
+jerk 都下降；RECAP 也没有恢复成功率。因此随机背景场景继续推荐 `bc_aug8`，
+不采用这两个 RL actor。
+
 ### 可视化腕部相机
 
 原生 MuJoCo viewer 右下角显示实时腕部相机画中画，默认 **320×320**，直接显示策略
@@ -416,3 +437,5 @@ uv run --offline --project ../lerobot-v0.7 --with mujoco \
 - `results/franka/stack_contact_500_random_bg/bc_aug8/eval_cpu_32_random_bg.json`
 - `results/franka/stack_contact_500_random_bg/bc_aug8/eval_cpu_100_random_bg_seed7000.json`
 - `results/franka/stack_contact_500_random_bg/bc_aug8/checkpoint.pt`
+- `results/franka/stack_contact_500_random_bg/grpo/eval_cpu_100_random_bg_seed7000.json`
+- `results/franka/stack_contact_500_random_bg/grpo_recap/eval_cpu_100_random_bg_seed7000.json`

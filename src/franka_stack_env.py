@@ -754,10 +754,21 @@ class FrankaStackVectorEnv:
         self.cfg = config or StackConfig()
         self.n = n_envs
         self.seed = seed
-        # Share the compiled model across workers; each worker keeps its own
-        # MjData.  This also allows one offscreen renderer to serve every env.
-        self.model = load_stack_model()
-        self.envs = [FrankaStackEnv(self.cfg, seed=seed + i, model=self.model) for i in range(n_envs)]
+        # Background randomisation mutates visual model fields, so each worker
+        # needs its own MjModel when that option is active.  Physics-only runs
+        # retain the cheaper shared-model path.
+        if self.cfg.randomize_background:
+            self.models = [load_stack_model() for _ in range(n_envs)]
+        else:
+            shared_model = load_stack_model()
+            self.models = [shared_model for _ in range(n_envs)]
+        # Keep ``model`` as a compatibility alias for callers that use it when
+        # no per-worker visual state is required.
+        self.model = self.models[0]
+        self.envs = [
+            FrankaStackEnv(self.cfg, seed=seed + i, model=self.models[i])
+            for i in range(n_envs)
+        ]
         self.done = np.zeros(n_envs, dtype=bool)
         self.t = np.zeros(n_envs, dtype=np.int64)
         self.episodes = 0
