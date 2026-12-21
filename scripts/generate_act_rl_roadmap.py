@@ -275,13 +275,13 @@ def generate(output: Path) -> None:
     )
     draw.text(
         (2492, 94),
-        "当前推荐路线",
+        "可观测双视角路线",
         font=font(25, True),
         fill="#B8D5EF",
     )
     draw.text(
         (2492, 130),
-        "97%",
+        "34%",
         font=font(56, True),
         fill="#52E2BB",
     )
@@ -314,9 +314,9 @@ def generate(output: Path) -> None:
             "#0E7490",
             "#E3F6FA",
             [
-                "seed 0–499 · 407,959 帧 · 40 Hz",
-                "新增 200/200 成功 · 600/600 对齐",
-                "随机槽位 x/y + 方块 yaw",
+                "seed 0–499 · 407,717 帧 · 40 Hz",
+                "500/500 成功 · 1500/1500 yaw 对齐",
+                "腕部 + 正面斜视第三视角",
             ],
         ),
         (
@@ -325,9 +325,9 @@ def generate(output: Path) -> None:
             "#5B4BC4",
             "#EEECFF",
             [
-                "robot 8D + env 19D + wrist RGB",
-                "+ progress 1D + 阶段 one-hot 4D",
-                "progress: 0 / 0.3 / 0.6 / 1.0",
+                "robot 8D + 可观测 env 7D + 双 RGB",
+                "env 仅夹爪/已知目标/抓取标志",
+                "无方块精确 xyz / yaw 输入",
             ],
         ),
         (
@@ -412,7 +412,7 @@ def generate(output: Path) -> None:
             "ACT 行为克隆 / SFT",
             [
                 "示教 → 条件 VAE → 动作块",
-                "ProgressHead 监督 0–1 完成度",
+                "双视角 ProgressHead 监督 0–1",
             ],
             BLUE,
             BLUE_SOFT,
@@ -444,9 +444,9 @@ def generate(output: Path) -> None:
             (108, 1248, 752, 1408),
             "Progress / 长程任务",
             [
-                "progress 头监控子任务完成度",
-                "阈值/阶段状态机串联绿→红→蓝",
-                "仿真用真值标签；部署需预测阶段",
+                "人工标签训练，推理输出 0–1",
+                "冻结后条件化 ACT / GRPO / RECAP",
+                "Critic 可训练时使用仿真真值",
             ],
             VIOLET,
             VIOLET_SOFT,
@@ -510,11 +510,11 @@ def generate(output: Path) -> None:
     lane_node(
         draw,
         a_boxes[2],
-        title="pure-500 ACT（无 DAgger）",
-        lines=["随机初始化 · CPU100盲测 · jerk .03084", "progress MAE .1094 · GRPO 后 41%"],
+        title="可观测双视角 ACT",
+        lines=["500 条修正示教 · CPU100 盲测", "无方块 xyz/yaw · 双相机条件"],
         accent="#3B82F6",
         soft=BLUE_SOFT,
-        metric="41%",
+        metric="15%",
         metric_color="#2563EB",
     )
     draw_arrow(draw, (1309, 810), (1344, 810), color="#8796AA")
@@ -562,11 +562,11 @@ def generate(output: Path) -> None:
     lane_node(
         draw,
         b_boxes[2],
-        title="pure-500：GRPO → RECAP",
-        lines=["CPU100盲测：GRPO 41% → RECAP 53%", "jerk .02771 · progress .0983"],
+        title="可观测双视角：GRPO → RECAP",
+        lines=["ACT 15% → GRPO 11% → RECAP 34%", "jerk .2063 · progress .0682"],
         accent=GREEN_BRIGHT,
         soft=GREEN_SOFT,
-        metric="53%",
+        metric="34%",
         metric_color=GREEN,
         metric_size=40,
     )
@@ -646,7 +646,7 @@ def generate(output: Path) -> None:
         draw,
         2638,
         744,
-        "当前推荐路线",
+        "修正观测路线",
         fill="#D5F6E9",
         text_fill="#075E4D",
         size=22,
@@ -656,18 +656,18 @@ def generate(output: Path) -> None:
         2638,
         808,
         [
-            "500 条示教",
-            "progress + 阶段条件",
-            "K=12 / 执行12步",
-            "两轮连续恢复 DAgger",
-            "冻结 ACT · 无额外 RL",
+            "500 条修正示教",
+            "wrist + third 双视角",
+            "监督 ProgressHead",
+            "7D 可观测状态",
+            "ACT → GRPO → RECAP",
         ],
         size=25,
         fill=WHITE,
         bold=True,
         line_gap=11,
     )
-    draw.text((2638, 1018), "97%", font=font(106, True), fill="#54E4BC")
+    draw.text((2638, 1018), "34%", font=font(106, True), fill="#54E4BC")
     draw.text(
         (2948, 1084),
         "/ 100",
@@ -686,10 +686,10 @@ def generate(output: Path) -> None:
         2638,
         1200,
         [
-            "成功局：752.8 步",
-            "关节命令 jerk：.00735",
-            "progress MAE：.0108",
-            "对齐抓取率：85.6%",
+            "clamped 34% / single 33%",
+            "平均步数：1059.5",
+            "command jerk：.2063",
+            "progress MAE：.0682",
         ],
         size=22,
         fill="#E7FFF8",
@@ -707,12 +707,12 @@ def generate(output: Path) -> None:
             "已验证有效",
             GREEN,
             GREEN_SOFT,
-            "✓",
+            "√",
             [
-                "阶段条件：归一化 progress + 4 维 one-hot",
-                "K=12 与完整执行 12 步必须匹配",
-                "500 条示教 + 两轮连续恢复 DAgger",
-                "最终 97%，jerk 0.00735，752.8 步",
+                "双视角 ProgressHead 训练集 MAE 0.00108",
+                "可观测状态去掉方块 xyz/yaw",
+                "GRPO 后接 RECAP：15% → 34%",
+                "步数 1138.6 → 1059.5，jerk 下降",
             ],
         ),
         (
@@ -722,10 +722,10 @@ def generate(output: Path) -> None:
             AMBER_SOFT,
             "≈",
             [
-                "Prefix / RTC 异步执行：降低块边界 jerk",
-                "PPO / RECAP / GRPO：依赖任务、奖励与超参",
-                "早期 yaw 基准 RECAP 可到 97%",
-                "RL 是高成功率后的可选微调，不是通用增益",
+                "纯 GRPO：15% → 11%，未稳定获益",
+                "RECAP 需在 GRPO actor 后继续训练",
+                "single-pass 33%，省略冻结参考几乎无损",
+                "特权 DAgger 97% 仍仅适合仿真对照",
             ],
         ),
         (
@@ -735,10 +735,10 @@ def generate(output: Path) -> None:
             RED_SOFT,
             "×",
             [
-                "pure-500 ACT：41%；GRPO：41%；RECAP：53%",
-                "旧最近邻 DAgger：单 NN 标签不可靠",
-                "97% 基线上 RECAP+GRPO：93.75–96.88%",
-                "pure-500 顺序 RL 仍远低于 DAgger 97%",
+                "MPS 选择集会高估 RL 收益，须 CPU 复核",
+                "进度标签在仿真由阶段事件生成",
+                "真实部署仍需替代 grasped 与 Critic 特权",
+                "双视角 128 数据训练降采样到 64",
             ],
         ),
     ]
@@ -796,7 +796,7 @@ def generate(output: Path) -> None:
     )
     draw.text(
         (1735, 1890),
-        "当前仿真评估使用环境真值 progress/阶段；真机需预测 progress 或显式任务管理器。",
+        "新策略推理使用双视角 ProgressHead；Critic 的仿真 progress 仅在训练期提供特权监督。",
         font=font(21),
         fill="#D5E1F0",
     )

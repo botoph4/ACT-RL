@@ -222,6 +222,7 @@ def main() -> None:
         randomize=True,
         randomize_yaw=bundle["include_yaw"],
         include_yaw=bundle["include_yaw"],
+        include_block_state=bundle["env_state_dim"] >= 16,
         require_grasp_alignment=bundle["include_yaw"],
         grasp_mode=bundle["grasp_mode"],
         randomize_background=bool(bundle.get("randomize_background", False)),

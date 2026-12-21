@@ -397,6 +397,67 @@ rollout 数量要求更高，10 轮不足以形成稳定提速。
 - 原始固定背景分布：使用 97% 的连续恢复 DAgger 模型；
 - 纯步数 RL actor 仅保留为负结果检查点。
 
+### 可观测双视角、监督 ProgressHead 与修正 500 条
+
+前述实验的 `observation.environment_state` 含三个方块的精确 xyz 与 yaw，是只能
+在仿真中读取的特权信息。修正数据协议将其删除，环境状态严格缩减为 7 维：
+
+- `gripper_x/y/z`；
+- 已知堆叠目标 `stack_x/y/z`；
+- `grasped` 仿真抓取标志。
+
+同时增加一台固定的正面斜视 `third_person` 相机，与原有腕部相机组成双视觉输入。
+两条图像均为 128×128；为了适配 24 GB 统一内存，训练 loader 会在不修改原数据
+的前提下缩放到 64×64。
+
+ProgressHead 是一个独立监督网络，输入 8 维机器人状态和两张相机图，输出经过
+Sigmoid 的 0–1 完成度。监督真值可在数据采集中指定，本次采用
+`0 / 0.3 / 0.6 / 1.0` 对应绿块落位、红块叠上、蓝块叠上和完成。损失为 MSE 加
+0.1×BCE，并同步使用双相机几何/光度增强。推理时 ProgressHead 先输出预测值，再与
+阶段 one-hot 一起条件化 ACT/RECAP actor；训练 Critic 仍可读取仿真 progress，
+这是只在训练中存在的特权信息。
+
+重新从 seed 0–499 采集 8 个分片，合并后为 500 episodes、407,717 帧、40 Hz：
+
+- 500/500 episode 完成三块堆叠，0 丢弃；
+- 1,500/1,500 次抓取满足 yaw 对齐，最大误差 0.00064 rad；
+- 腕部与第三视角视频键均存在；
+- 环境状态为 7 维，字段名中不存在任何 `green/red/blue_box_x/y/z/yaw`。
+
+训练沿用 K=12、执行 12 步、随机背景和双视角图像增强。ProgressHead 先训练 5 个
+epoch，训练集 MAE 为 0.00108；随后冻结 ProgressHead，并以其预测 progress
+条件化 ACT BC，避免训练期输入人工标签、推理期却输入预测值的分布不一致。ACT
+BC 8 个 epoch 的 `raw_l1` 从 0.02763 降到 0.00966。
+
+以该 ACT 为冻结 reference，先做 12 轮 group-size 4 的 GRPO；再从选中的 GRPO
+actor 初始化，做 10 轮 RECAP。三份 checkpoint 在相同 CPU seed 7000–7099 上各
+盲测 100 局：
+
+| 修正后路线 | CPU 100 局成功率 | 平均步数 | command jerk | joint command jerk | progress MAE | final progress |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| ACT BC | 15% | 1138.6 | 0.2478 | 0.04034 | 0.0933 | 0.260 |
+| ACT → GRPO clamped | 11% | 1154.4 | 0.2656 | 0.04043 | 0.0968 | 0.181 |
+| ACT → GRPO single-pass | 12% | 1150.5 | 0.2618 | 0.03970 | 0.0984 | 0.201 |
+| **ACT → GRPO → RECAP clamped** | **34%** | **1059.5** | **0.2063** | 0.03435 | **0.0682** | 0.401 |
+| ACT → GRPO → RECAP single-pass | 33% | 1063.7 | 0.2028 | 0.03544 | 0.0908 | 0.426 |
+
+结论：
+
+1. 去掉精确方块 xyz/yaw 后，ACT BC 从旧特权数据的 63% 降到 15%，不能把两个
+   数字直接比较；这说明视觉与可观测状态仍不足以替代完整几何信息。
+2. 单独 GRPO 没有在 CPU 盲测中改善 ACT，成功率降为 11%；随后接 RECAP 才把
+   成功率提高到 34%，同时降低平均步数、command jerk 与 progress MAE。
+3. RECAP clamped 与 single-pass 成功率只差 1 个百分点，说明部署可省去冻结 BC
+   参考前向；single-pass 的 progress MAE 较差，若进度判断重要则保留 clamped。
+4. MPS 选择集曾把 RECAP 中间轮评为 50%，CPU 100 局为 34%，继续沿用 CPU 盲测
+   作为结论口径。
+5. `grasped` 仍是仿真标志；真机版本需要由夹爪位置/接触力或视觉估计替代。
+
+结果文件位于
+`results/franka/stack_contact_500_observable_bg_dual/`：`act_bc/`、`act_grpo/`、
+`act_grpo_recap/` 下分别有 `checkpoint.pt`、训练 `metrics.json` 和
+`eval_cpu_100_seed7000*.json`。
+
 ### 可视化腕部相机
 
 原生 MuJoCo viewer 右下角显示实时腕部相机画中画，默认 **320×320**，直接显示策略
