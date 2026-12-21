@@ -465,6 +465,36 @@ actor 初始化，做 10 轮 RECAP。三份 checkpoint 在相同 CPU seed 7000�
 策略/回合/步数、actual/predicted progress、抓取与成功状态分别位于左上、右上、
 左下角，不再叠加覆盖。`--viewer-camera wrist` 可把主窗口切到腕部相机。
 
+### 服务器端 128×128 复训
+
+在 `10.8.1.106`（主机 `gpu`、用户 `xingchen`）的 RTX 6000 Ada GPU 3 上使用
+LeRobot 0.7、PyTorch 2.15 CUDA 13.2 和 MuJoCo EGL 无头渲染重新训练，输入保持
+完整 128×128，不再缩放到 64×64：
+
+- 代码目录：`/home/xingchen/ACT-RL`；
+- LeRobot 目录：`/home/xingchen/lerobot-v0.7`；
+- 500 条双视角数据暂存：`/home/xingchen/ACT-RL/data/franka/stack_contact_500_observable_bg_dual`；
+- 预期 NAS 目录：`/mnt/isa_control`，但服务器采集时该 CIFS 卷已 100% 满，
+  4 KB 写入返回 `No space left on device`，因此未删除任何已有数据，先使用本地盘。
+
+双视角 128×128 训练将图像增强移到 GPU 执行，ACT BC 平均约 2.4 分钟/epoch。
+8 epochs 最终 raw L1 为 0.008516，ProgressHead 数据集 MAE 为 0.00269。服务器上
+32 局 GPU 选择集结果如下：
+
+| 服务器 128×128 路线 | 32 局成功率 | 平均步数 | command jerk | progress MAE |
+| --- | ---: | ---: | ---: | ---: |
+| ACT BC | **75.00%** | **865.1** | 0.1043 | **0.00819** |
+| ACT → GRPO（选择 Iteration 0） | **75.00%** | **865.1** | 0.1043 | **0.00819** |
+| ACT → GRPO → RECAP（选择 Iteration 0） | **75.00%** | **865.1** | 0.1043 | **0.00819** |
+
+GRPO 和 RECAP 的末轮 actor 分别退化到 46.88% 和 53.13%，选择器均保留训练初始
+actor（Iteration 0）。与 64×64 的 15% 基线相比，128×128 显著提高了强基线的
+成功率；当 BC 已达到 75% 时，当前 GRPO/RECAP 超参没有带来额外增益，不能把
+强视觉基线上的 RL 结果外推到弱基线。
+
+checkpoint 位于
+`/home/xingchen/ACT-RL/results/franka/stack_contact_500_observable_bg_dual_128/`。
+
 ## 9. 复现
 
 ```bash
