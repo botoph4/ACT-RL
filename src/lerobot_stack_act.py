@@ -415,12 +415,17 @@ def _make_bc_batch(
     use_predicted_progress: bool = False,
 ) -> dict[str, torch.Tensor]:
     starts = data.chunk_indices[sample_ids, 0]
-    images = data.images[starts].float() / 255.0
+    # Copy only the small uint8 batch to the accelerator first.  Running
+    # grid_sample and photometric augmentation on CUDA/MPS avoids a CPU image
+    # pipeline that otherwise dominates 128x128 dual-view training.
+    images = data.images[starts].to(device).float() / 255.0
     if image_augment is not None:
         images = augment_wrist_images(images, image_augment)
     third_person_images = None
     if data.third_person_images is not None:
-        third_person_images = data.third_person_images[starts].float() / 255.0
+        third_person_images = (
+            data.third_person_images[starts].to(device).float() / 255.0
+        )
         if image_augment is not None:
             third_person_images = augment_wrist_images(
                 third_person_images,
@@ -479,12 +484,14 @@ def _make_dagger_batch(
     condition_on_progress: bool = False,
     image_augment: ImageAugmentConfig | None = None,
 ) -> dict[str, torch.Tensor]:
-    images = samples.images[sample_ids].float() / 255.0
+    images = samples.images[sample_ids].to(device).float() / 255.0
     if image_augment is not None:
         images = augment_wrist_images(images, image_augment)
     third_person_images = None
     if samples.third_person_images is not None:
-        third_person_images = samples.third_person_images[sample_ids].float() / 255.0
+        third_person_images = (
+            samples.third_person_images[sample_ids].to(device).float() / 255.0
+        )
         if image_augment is not None:
             third_person_images = augment_wrist_images(
                 third_person_images,
