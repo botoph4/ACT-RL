@@ -492,6 +492,13 @@ actor（Iteration 0）。与 64×64 的 15% 基线相比，128×128 显著提高
 成功率；当 BC 已达到 75% 时，当前 GRPO/RECAP 超参没有带来额外增益，不能把
 强视觉基线上的 RL 结果外推到弱基线。
 
+随后保持其余超参不变，将 GRPO 从 12 轮延长到 48 轮复测。48 轮 GRPO 用时
+1,619.9 秒、收集 310 个训练 episode；末轮 actor 为 50%，选择器仍保留
+Iteration 0。第 28 轮候选达到 75% 并把 command jerk 降至 0.0725，但平均步数
+875.5、progress MAE 0.0151 均差于 baseline 的 865.1 与 0.00819，因此综合
+selection score 仍未超过 baseline。说明单纯延长 GRPO 迭代没有解决 128×128
+强基线上的奖励噪声和优化方向问题。
+
 checkpoint 位于
 `/home/xingchen/ACT-RL/results/franka/stack_contact_500_observable_bg_dual_128/`。
 
