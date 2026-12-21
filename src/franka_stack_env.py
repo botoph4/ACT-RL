@@ -31,6 +31,13 @@ WRIST_CAMERA_POS = (0.055, 0.0, 0.035)
 WRIST_CAMERA_QUAT = (0.191519, 0.680676, 0.680676, 0.191519)
 WRIST_CAMERA_FOVY = 75.0
 
+THIRD_PERSON_CAMERA_NAME = "third_person"
+THIRD_PERSON_CAMERA_POS = (1.10, -0.65, 0.78)
+THIRD_PERSON_CAMERA_TARGET = (0.42, 0.07, 0.12)
+THIRD_PERSON_CAMERA_FOVY = 55.0
+
+OBSERVABLE_ENV_STATE_DIM = 7  # gripper (3) + known stack target (3) + grasped (1)
+
 # Muted background colours deliberately avoid the red/green/blue block colours.
 DEFAULT_BACKGROUND_COLORS: tuple[tuple[float, float, float, float], ...] = (
     (0.20, 0.30, 0.43, 1.0),
@@ -78,6 +85,9 @@ class StackConfig:
     )
     # When False, observation.environment_state keeps the legacy 16-D schema.
     include_yaw: bool = True
+    # When False, environment_state omits simulator-only exact block xyz/yaw.
+    # It then contains only gripper xyz, known stack target xyz, and grasp flag.
+    include_block_state: bool = True
     # A square has four equivalent grasp orientations separated by pi/2.
     # Enforce that the finger-separation axis is aligned with a cube side
     # before the kinematic centre grasp is allowed to attach.
@@ -105,8 +115,16 @@ class StackConfig:
     success_bonus: float = 10.0
 
 
-def obs_dim(include_yaw: bool = True) -> int:
-    return 7 + 1 + 3 + 3 * 3 + 3 + 1 + (3 if include_yaw else 0)
+def env_state_dim(
+    include_yaw: bool = True,
+    include_block_state: bool = True,
+) -> int:
+    block_dims = 3 * 3 + (3 if include_yaw else 0) if include_block_state else 0
+    return 3 + block_dims + 3 + 1
+
+
+def obs_dim(include_yaw: bool = True, include_block_state: bool = True) -> int:
+    return 7 + 1 + env_state_dim(include_yaw, include_block_state)
 
 
 def action_dim() -> int:
@@ -123,7 +141,23 @@ def load_stack_model(xml_path: str | None = None) -> mujoco.MjModel:
     """
     path = xml_path or XML
     model = mujoco.MjModel.from_xml_path(path)
-    if mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, WRIST_CAMERA_NAME) >= 0:
+    has_wrist = (
+        mujoco.mj_name2id(
+            model,
+            mujoco.mjtObj.mjOBJ_CAMERA,
+            WRIST_CAMERA_NAME,
+        )
+        >= 0
+    )
+    has_third = (
+        mujoco.mj_name2id(
+            model,
+            mujoco.mjtObj.mjOBJ_CAMERA,
+            THIRD_PERSON_CAMERA_NAME,
+        )
+        >= 0
+    )
+    if has_wrist and has_third:
         return model
 
     if not hasattr(mujoco, "MjSpec"):
@@ -133,30 +167,73 @@ def load_stack_model(xml_path: str | None = None) -> mujoco.MjModel:
         )
     spec = mujoco.MjSpec.from_file(path)
     hand = spec.body("hand")
-    if hand is None:
+    if hand is None and not has_wrist:
         raise RuntimeError("Panda 'hand' body was not found in the stack scene")
-    hand.add_camera(
-        name=WRIST_CAMERA_NAME,
-        pos=list(WRIST_CAMERA_POS),
-        quat=list(WRIST_CAMERA_QUAT),
-        fovy=WRIST_CAMERA_FOVY,
-    )
+    if not has_wrist:
+        hand.add_camera(
+            name=WRIST_CAMERA_NAME,
+            pos=list(WRIST_CAMERA_POS),
+            quat=list(WRIST_CAMERA_QUAT),
+            fovy=WRIST_CAMERA_FOVY,
+        )
+    if not has_third:
+        position = np.asarray(THIRD_PERSON_CAMERA_POS, dtype=np.float64)
+        target = np.asarray(THIRD_PERSON_CAMERA_TARGET, dtype=np.float64)
+        forward = target - position
+        forward /= np.linalg.norm(forward)
+        camera_z = -forward
+        camera_x = np.cross(np.array([0.0, 0.0, 1.0]), camera_z)
+        camera_x /= np.linalg.norm(camera_x)
+        camera_y = np.cross(camera_z, camera_x)
+        rotation = np.stack([camera_x, camera_y, camera_z], axis=1)
+        quat = np.zeros(4, dtype=np.float64)
+        mujoco.mju_mat2Quat(quat, rotation.reshape(-1))
+        spec.worldbody.add_camera(
+            name=THIRD_PERSON_CAMERA_NAME,
+            pos=list(THIRD_PERSON_CAMERA_POS),
+            quat=quat.tolist(),
+            fovy=THIRD_PERSON_CAMERA_FOVY,
+        )
     return spec.compile()
 
 
-class WristCameraRenderer:
-    """Reusable offscreen renderer for ``observation.images.wrist``."""
+class CameraRenderer:
+    """Reusable offscreen renderer for a named MuJoCo camera."""
 
-    def __init__(self, model: mujoco.MjModel, size: int = 128):
+    def __init__(
+        self,
+        model: mujoco.MjModel,
+        size: int = 128,
+        camera_name: str = WRIST_CAMERA_NAME,
+    ):
         self.size = int(size)
+        self.camera_name = camera_name
         self.renderer = mujoco.Renderer(model, height=self.size, width=self.size)
 
     def render(self, data: mujoco.MjData) -> np.ndarray:
-        self.renderer.update_scene(data, camera=WRIST_CAMERA_NAME)
+        self.renderer.update_scene(data, camera=self.camera_name)
         return self.renderer.render().copy()
 
     def close(self) -> None:
         self.renderer.close()
+
+
+class WristCameraRenderer(CameraRenderer):
+    """Offscreen wrist-camera renderer for policy input."""
+
+    def __init__(self, model: mujoco.MjModel, size: int = 128):
+        super().__init__(model, size=size, camera_name=WRIST_CAMERA_NAME)
+
+
+class ThirdPersonCameraRenderer(CameraRenderer):
+    """Offscreen front-oblique camera covering the full workspace."""
+
+    def __init__(self, model: mujoco.MjModel, size: int = 128):
+        super().__init__(
+            model,
+            size=size,
+            camera_name=THIRD_PERSON_CAMERA_NAME,
+        )
 
 
 class FrankaStackEnv:
@@ -394,11 +471,16 @@ class FrankaStackEnv:
             self.data.qpos[0:7],
             np.array([self.finger_open()], dtype=np.float32),
             self.gripper_pos(),
-            *[self.cube_pos(n) for n in CUBE_NAMES],
-            np.array([*self.cfg.stack_xy, 0.06], dtype=np.float32),
-            np.array([grasped_flag], dtype=np.float32),
         ]
-        if self.cfg.include_yaw:
+        if self.cfg.include_block_state:
+            values.extend(self.cube_pos(n) for n in CUBE_NAMES)
+        values.extend(
+            [
+                np.array([*self.cfg.stack_xy, 0.06], dtype=np.float32),
+                np.array([grasped_flag], dtype=np.float32),
+            ]
+        )
+        if self.cfg.include_yaw and self.cfg.include_block_state:
             values.append(
                 np.array(
                     [self.block_yaw(n) for n in CUBE_NAMES],
@@ -812,7 +894,16 @@ class FrankaStackVectorEnv:
 
     def step(self, actions: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
         actions = np.asarray(actions, dtype=np.float32)
-        obs = np.empty((self.n, obs_dim(self.cfg.include_yaw)), dtype=np.float32)
+        obs = np.empty(
+            (
+                self.n,
+                obs_dim(
+                    self.cfg.include_yaw,
+                    self.cfg.include_block_state,
+                ),
+            ),
+            dtype=np.float32,
+        )
         reward = np.zeros(self.n, dtype=np.float32)
         jerk = np.zeros(self.n, dtype=np.float32)
         cmd_vel = np.zeros(self.n, dtype=np.float32)

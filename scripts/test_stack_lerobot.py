@@ -29,21 +29,30 @@ from lerobot.utils.constants import OBS_ENV_STATE, OBS_STATE
 from src.franka_stack_demos import HOME_Q, StackIK, generate_stack_demos
 from src.franka_stack_env import (
     CUBE_NAMES,
+    OBSERVABLE_ENV_STATE_DIM,
+    THIRD_PERSON_CAMERA_NAME,
     XML,
     FrankaStackEnv,
     StackConfig,
     WRIST_CAMERA_NAME,
+    ThirdPersonCameraRenderer,
     WristCameraRenderer,
+    env_state_dim,
     load_stack_model,
+    obs_dim,
 )
 from src.lerobot_stack_act import (
     IMAGE_KEY,
     PROGRESS_KEY,
+    THIRD_PERSON_IMAGE_KEY,
     LeRobotWristChunkActor,
+    StackProgressHead,
+    _make_bc_batch,
     build_stack_act_config,
     load_stack_dataset,
     make_reference_mean,
     raw_obs_to_policy_batch,
+    train_progress_head,
 )
 from src.stack_recap_grpo import StackRecapGRPOTrainer
 from src.stack_recovery import ScriptedRecoveryPlanner
@@ -237,12 +246,166 @@ def test_runtime_camera_injection() -> None:
     model = load_stack_model(str(temp / "franka_stack.xml"))
     camera_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, WRIST_CAMERA_NAME)
     assert camera_id >= 0
+    third_camera_id = mujoco.mj_name2id(
+        model,
+        mujoco.mjtObj.mjOBJ_CAMERA,
+        THIRD_PERSON_CAMERA_NAME,
+    )
+    assert third_camera_id >= 0
     data = mujoco.MjData(model)
     mujoco.mj_forward(model, data)
     renderer = WristCameraRenderer(model, 64)
     frame = renderer.render(data)
     renderer.close()
     assert frame.shape == (64, 64, 3)
+    third_renderer = ThirdPersonCameraRenderer(model, 64)
+    third_frame = third_renderer.render(data)
+    third_renderer.close()
+    assert third_frame.shape == (64, 64, 3)
+    assert float(third_frame.std()) > 5.0
+
+
+def test_observable_environment_state() -> None:
+    assert OBSERVABLE_ENV_STATE_DIM == 7
+    assert env_state_dim(include_yaw=True, include_block_state=False) == 7
+    assert obs_dim(include_yaw=True, include_block_state=False) == 15
+    env = FrankaStackEnv(
+        StackConfig(
+            randomize=True,
+            randomize_yaw=True,
+            include_block_state=False,
+            include_yaw=True,
+            grasp_mode="contact",
+        ),
+        seed=31,
+    )
+    observation = env.reset(seed=31)
+    assert observation.shape == (15,)
+    env_state = observation[8:]
+    assert env_state.shape == (7,)
+    assert np.allclose(env_state[:3], env.gripper_pos())
+    assert np.allclose(env_state[3:6], [*env.cfg.stack_xy, 0.06])
+    assert env_state[6] == 0.0
+
+
+def test_dual_view_progress_head_and_act(
+    image: np.ndarray,
+    obs: np.ndarray,
+    actions: np.ndarray,
+) -> Path:
+    parent = Path(tempfile.mkdtemp(prefix="actrl_dualview_unit_test_"))
+    root = parent / "dataset"
+    features = {
+        OBS_STATE: {"dtype": "float32", "shape": (8,), "names": None},
+        OBS_ENV_STATE: {"dtype": "float32", "shape": (7,), "names": None},
+        IMAGE_KEY: {
+            "dtype": "video",
+            "shape": (64, 64, 3),
+            "names": ["height", "width", "channels"],
+        },
+        THIRD_PERSON_IMAGE_KEY: {
+            "dtype": "video",
+            "shape": (64, 64, 3),
+            "names": ["height", "width", "channels"],
+        },
+        PROGRESS_KEY: {"dtype": "float32", "shape": (1,), "names": None},
+        "action": {"dtype": "float32", "shape": (8,), "names": None},
+    }
+    dataset = LeRobotDataset.create(
+        repo_id="local/actrl_dualview_unit_test",
+        fps=40,
+        features=features,
+        root=root,
+        robot_type="franka",
+        use_videos=True,
+    )
+    third_image = np.roll(image, shift=17, axis=1)
+    env_state = np.array([0.30, 0.10, 0.24, 0.54, 0.02, 0.06, 0.0])
+    progress_values = [0.0, 0.0, 0.3, 0.3, 0.6, 0.6, 1.0, 1.0]
+    for i in range(8):
+        dataset.add_frame(
+            {
+                OBS_STATE: torch.from_numpy(obs[i, :8]).float(),
+                OBS_ENV_STATE: torch.from_numpy(env_state).float(),
+                IMAGE_KEY: image,
+                THIRD_PERSON_IMAGE_KEY: third_image,
+                PROGRESS_KEY: torch.tensor(
+                    [progress_values[i]],
+                    dtype=torch.float32,
+                ),
+                "action": torch.from_numpy(actions[i]).float(),
+                "task": "dual-view unit test stacking",
+            }
+        )
+    dataset.save_episode()
+    dataset.finalize()
+
+    arrays = load_stack_dataset(
+        root,
+        "local/actrl_dualview_unit_test",
+        image_size=64,
+    )
+    assert arrays.env_states.shape == (8, 7)
+    assert arrays.third_person_images is not None
+    assert arrays.third_person_images.shape == arrays.images.shape
+
+    head, history = train_progress_head(
+        arrays,
+        use_env_state=False,
+        device="cpu",
+        epochs=1,
+        batch_size=4,
+    )
+    assert len(history) == 1 and np.isfinite(history[0])
+    sample_ids = torch.arange(2)
+    bc_batch = _make_bc_batch(
+        arrays,
+        sample_ids,
+        "cpu",
+        condition_on_progress=True,
+        progress_head=head,
+        use_predicted_progress=True,
+    )
+    starts = arrays.chunk_indices[sample_ids, 0]
+    head_raw = {
+        OBS_STATE: arrays.states[starts],
+        IMAGE_KEY: arrays.images[starts],
+        THIRD_PERSON_IMAGE_KEY: arrays.third_person_images[starts],
+    }
+    with torch.no_grad():
+        predicted = head(head_raw).reshape(2, 1)
+    assert bc_batch[OBS_ENV_STATE].shape == (2, 7 + 5)
+    assert torch.allclose(bc_batch[OBS_ENV_STATE][:, 7:8], predicted)
+    assert not torch.allclose(
+        bc_batch[OBS_ENV_STATE][:, 7:8],
+        arrays.progress[starts],
+    )
+
+    config = build_stack_act_config(
+        "cpu",
+        image_size=64,
+        use_env_state=True,
+        env_state_dim=7,
+        condition_on_progress=True,
+        use_third_person=True,
+        use_vae=False,
+    )
+    policy = ACTPolicy(config)
+    policy.eval()
+    with torch.no_grad():
+        actions_hat, _ = policy.model(bc_batch)
+    assert actions_hat.shape == (2, config.chunk_size, 8)
+    assert len(bc_batch["observation.images"]) == 2
+
+    progress_head = StackProgressHead(
+        use_env_state=False,
+        env_state_dim=7,
+        use_third_person=True,
+    )
+    progress = progress_head(head_raw)
+    assert progress.shape == (2, 1)
+    assert bool(((progress >= 0.0) & (progress <= 1.0)).all())
+    return root
 
 
 def test_act_rl_actor_smoke() -> None:
@@ -428,6 +591,7 @@ def test_background_and_image_augmentation() -> None:
         ),
         seed=17,
         image_size=32,
+        use_third_person=True,
     )
     try:
         vector_colors = {
@@ -443,6 +607,9 @@ def test_background_and_image_augmentation() -> None:
         rendered = vector.observe_batch()[IMAGE_KEY]
         assert rendered.shape == (3, 3, 32, 32)
         assert rendered.dtype == np.uint8
+        rendered_third = vector.observe_batch()[THIRD_PERSON_IMAGE_KEY]
+        assert rendered_third.shape == (3, 3, 32, 32)
+        assert rendered_third.dtype == np.uint8
     finally:
         vector.close()
 
@@ -539,9 +706,13 @@ def main() -> None:
     test_grasp_alignment_is_enforced()
     print("PASS yaw-aligned planning / misaligned grasp rejection")
     test_runtime_camera_injection()
-    print("PASS runtime wrist-camera injection without XML camera")
+    print("PASS runtime wrist/third-person camera injection")
+    test_observable_environment_state()
+    print("PASS 7-D observable environment state without block xyz/yaw")
     dataset_root = test_lerobot_roundtrip(image, obs, actions)
     print("PASS LeRobot 0.7 dataset round-trip / chunk loader")
+    test_dual_view_progress_head_and_act(image, obs, actions)
+    print("PASS dual-view progress-head supervision / ACT condition path")
     test_act_rl_actor_smoke()
     print("PASS ACT-RL actor forward / backward")
     test_viewer_overlay_layout()

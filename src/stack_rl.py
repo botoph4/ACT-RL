@@ -14,6 +14,7 @@ from lerobot.utils.constants import OBS_ENV_STATE, OBS_STATE
 
 from .franka_stack_env import (
     FrankaStackVectorEnv,
+    ThirdPersonCameraRenderer,
     WristCameraRenderer,
 )
 from .lerobot_stack_act import (
@@ -23,6 +24,7 @@ from .lerobot_stack_act import (
     PROGRESS_KEY,
     ROBOT_STATE_DIM,
     STATE_SCALE,
+    THIRD_PERSON_IMAGE_KEY,
     raw_obs_to_policy_batch,
     unscale_actions,
 )
@@ -41,40 +43,103 @@ def chunk_smoothness_loss(actions: torch.Tensor) -> torch.Tensor:
 class FrankaStackWristVectorEnv(FrankaStackVectorEnv):
     """Stack vector env with on-demand wrist rendering at chunk boundaries."""
 
-    def __init__(self, n_envs: int, config=None, seed: int = 0, image_size: int = 64):
+    def __init__(
+        self,
+        n_envs: int,
+        config=None,
+        seed: int = 0,
+        image_size: int = 64,
+        use_third_person: bool = False,
+    ):
         super().__init__(n_envs=n_envs, config=config, seed=seed)
         self.image_size = int(image_size)
+        self.use_third_person = bool(use_third_person)
         self.renderers = [
             WristCameraRenderer(model, size=self.image_size)
             for model in self.models
         ]
+        self.third_person_renderers = (
+            [
+                ThirdPersonCameraRenderer(model, size=self.image_size)
+                for model in self.models
+            ]
+            if self.use_third_person
+            else []
+        )
 
     def observe_batch(self) -> dict[str, np.ndarray]:
         obs = self.observe()
         images = []
+        third_person_images = []
         for env, renderer in zip(self.envs, self.renderers):
             rgb = renderer.render(env.data)
             images.append(np.asarray(rgb, dtype=np.uint8).transpose(2, 0, 1).copy())
-        return {
+        if self.third_person_renderers:
+            for env, renderer in zip(
+                self.envs,
+                self.third_person_renderers,
+            ):
+                rgb = renderer.render(env.data)
+                third_person_images.append(
+                    np.asarray(rgb, dtype=np.uint8)
+                    .transpose(2, 0, 1)
+                    .copy()
+                )
+        observation = {
             OBS_STATE: obs[:, :ROBOT_STATE_DIM].astype(np.float32, copy=True),
             OBS_ENV_STATE: obs[:, ROBOT_STATE_DIM:].astype(np.float32, copy=True),
             IMAGE_KEY: np.stack(images, axis=0).astype(np.uint8),
             PROGRESS_KEY: np.asarray([[env.progress()] for env in self.envs], dtype=np.float32),
         }
+        if third_person_images:
+            observation[THIRD_PERSON_IMAGE_KEY] = np.stack(
+                third_person_images,
+                axis=0,
+            ).astype(np.uint8)
+        return observation
 
     def close(self) -> None:
         for renderer in self.renderers:
+            renderer.close()
+        for renderer in self.third_person_renderers:
             renderer.close()
 
 
 def obs_numpy_to_tensors(obs: dict[str, np.ndarray], device: str | torch.device) -> dict[str, torch.Tensor]:
     out: dict[str, torch.Tensor] = {}
     for key, value in obs.items():
-        if key == IMAGE_KEY:
+        if key.startswith("observation.images."):
             out[key] = torch.from_numpy(value).to(device=device).float() / 255.0
         else:
             out[key] = torch.from_numpy(value).to(device=device).float()
     return out
+
+
+def _conditioned_policy_batch(
+    raw_obs: dict[str, torch.Tensor],
+    *,
+    device: str | torch.device,
+    condition_on_progress: bool,
+    progress_head: nn.Module | None,
+    use_predicted_progress: bool,
+) -> dict[str, torch.Tensor]:
+    if use_predicted_progress:
+        if progress_head is None:
+            raise ValueError(
+                "use_predicted_progress requires a supervised progress_head"
+            )
+        head_obs = {
+            key: value.to(device) for key, value in raw_obs.items()
+        }
+        with torch.no_grad():
+            predicted = progress_head(head_obs).reshape(-1, 1)
+        raw_obs = dict(raw_obs)
+        raw_obs[PROGRESS_KEY] = predicted.to(device)
+    return raw_obs_to_policy_batch(
+        raw_obs,
+        device=device,
+        condition_on_progress=condition_on_progress,
+    )
 
 
 def critic_features(raw_obs: dict[str, torch.Tensor]) -> torch.Tensor:
@@ -132,6 +197,8 @@ class StackPPOTrainer:
         env_state_dim: int | None = None,
         smoothness_loss_weight: float = 0.0,
         condition_on_progress: bool = False,
+        progress_head: nn.Module | None = None,
+        use_predicted_progress: bool = False,
     ):
         self.device = torch.device(device)
         self.actor = actor.to(self.device)
@@ -150,6 +217,8 @@ class StackPPOTrainer:
         self.value_coef = float(value_coef)
         self.smoothness_loss_weight = float(smoothness_loss_weight)
         self.condition_on_progress = bool(condition_on_progress)
+        self.progress_head = progress_head
+        self.use_predicted_progress = bool(use_predicted_progress)
 
         self.critic = StackCritic(
             input_dim=ROBOT_STATE_DIM + self.env_state_dim + 1
@@ -193,10 +262,12 @@ class StackPPOTrainer:
 
         for _ in range(self.horizon):
             obs_t = obs_numpy_to_tensors(self.env.observe_batch(), self.device)
-            policy_batch = raw_obs_to_policy_batch(
+            policy_batch = _conditioned_policy_batch(
                 obs_t,
                 device=self.device,
                 condition_on_progress=self.condition_on_progress,
+                progress_head=self.progress_head,
+                use_predicted_progress=self.use_predicted_progress,
             )
 
             with torch.no_grad():
@@ -288,10 +359,12 @@ class StackPPOTrainer:
                 ids = perm[i : i + batch_size]
                 mini_obs = {key: value[ids] for key, value in obs.items()}
                 if update_actor:
-                    policy_batch = raw_obs_to_policy_batch(
+                    policy_batch = _conditioned_policy_batch(
                         mini_obs,
                         device=self.device,
                         condition_on_progress=self.condition_on_progress,
+                        progress_head=self.progress_head,
+                        use_predicted_progress=self.use_predicted_progress,
                     )
                     raw_mean = self.actor.mean_raw(policy_batch)[:, : self.c]
                     mean = ref_mean[ids] + (raw_mean - ref_mean[ids]).clamp(

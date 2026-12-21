@@ -76,9 +76,10 @@ def rl_config_from_args(
 ) -> StackConfig:
     return StackConfig(
         randomize=args.randomize,
-        randomize_yaw=args.randomize_yaw and env_state_dim > 16,
-        include_yaw=env_state_dim > 16,
-        require_grasp_alignment=env_state_dim > 16,
+        randomize_yaw=args.randomize_yaw,
+        include_yaw=True,
+        require_grasp_alignment=True,
+        include_block_state=env_state_dim >= 16,
         grasp_mode=args.grasp_mode,
         randomize_background=args.randomize_background,
         reward_time=args.reward_time,
@@ -114,6 +115,18 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--use-env-state", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--use-vae", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--use-third-person",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="add observation.images.third_person as a second visual input",
+    )
+    parser.add_argument(
+        "--progress-use-env-state",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="whether the supervised progress head consumes environment_state",
+    )
     parser.add_argument(
         "--condition-on-progress",
         action=argparse.BooleanOptionalAction,
@@ -262,6 +275,12 @@ def main() -> None:
         f"chunks={data.sample_count} fps={data.fps} image={data.image_size}"
     )
     env_state_dim = int(data.env_states.shape[1])
+    progress_use_env_state = (
+        bool(args.use_env_state and not args.use_third_person)
+        if args.progress_use_env_state is None
+        else bool(args.progress_use_env_state)
+    )
+    visual_progress_condition = bool(args.use_third_person)
     image_augment_config = (
         ImageAugmentConfig().scaled(args.image_augment_strength)
         if args.image_augment
@@ -274,6 +293,7 @@ def main() -> None:
         use_env_state=args.use_env_state,
         env_state_dim=env_state_dim,
         condition_on_progress=args.condition_on_progress,
+        use_third_person=args.use_third_person,
         use_vae=args.use_vae,
         learning_rate=args.bc_lr,
     )
@@ -284,8 +304,34 @@ def main() -> None:
         policy.load_state_dict(init_checkpoint["policy"])
         print(f"loaded initial ACT weights from {args.init_checkpoint}")
 
+    if args.progress_epochs > 0:
+        print("training supervised 0-1 progress head...")
+        started = time.time()
+        progress_head, progress_history = train_progress_head(
+            data,
+            use_env_state=progress_use_env_state,
+            device=device,
+            epochs=args.progress_epochs,
+        )
+        print(f"progress head finished in {time.time() - started:.1f}s")
+    else:
+        if init_checkpoint is None or "progress_head" not in init_checkpoint:
+            raise ValueError("--progress-epochs 0 requires a checkpoint with progress_head")
+        from src.lerobot_stack_act import WristProgressHead
+
+        progress_head = WristProgressHead(
+            use_env_state=progress_use_env_state,
+            env_state_dim=env_state_dim,
+            use_third_person=args.use_third_person,
+        ).to(device)
+        progress_head.load_state_dict(init_checkpoint["progress_head"])
+        progress_head.eval()
+        progress_history = []
+    progress_dataset_mae = evaluate_progress_head(progress_head, data, device=device)
+    print(f"progress head dataset MAE={progress_dataset_mae:.5f}")
+
     if args.bc_epochs > 0:
-        print("training wrist-image ACT by behavior cloning...")
+        print("training dual-view ACT by behavior cloning...")
         started = time.time()
         bc_history = train_bc(
             policy,
@@ -297,37 +343,16 @@ def main() -> None:
             max_batches_per_epoch=args.max_batches,
             critical_weight=args.bc_critical_weight,
             image_augment=image_augment_config,
+            progress_head=(
+                progress_head if visual_progress_condition else None
+            ),
+            use_predicted_progress=visual_progress_condition,
         )
         print(f"BC finished in {time.time() - started:.1f}s")
     else:
         if init_checkpoint is None:
             raise ValueError("--bc-epochs 0 requires --init-checkpoint")
         bc_history = {"l1": [], "kl": []}
-
-    if args.progress_epochs > 0:
-        print("training supervised 0-1 progress head...")
-        started = time.time()
-        progress_head, progress_history = train_progress_head(
-            data,
-            use_env_state=args.use_env_state,
-            device=device,
-            epochs=args.progress_epochs,
-        )
-        print(f"progress head finished in {time.time() - started:.1f}s")
-    else:
-        if init_checkpoint is None or "progress_head" not in init_checkpoint:
-            raise ValueError("--progress-epochs 0 requires a checkpoint with progress_head")
-        from src.lerobot_stack_act import WristProgressHead
-
-        progress_head = WristProgressHead(
-            use_env_state=args.use_env_state,
-            env_state_dim=env_state_dim,
-        ).to(device)
-        progress_head.load_state_dict(init_checkpoint["progress_head"])
-        progress_head.eval()
-        progress_history = []
-    progress_dataset_mae = evaluate_progress_head(progress_head, data, device=device)
-    print(f"progress head dataset MAE={progress_dataset_mae:.5f}")
 
     reference_mean = make_reference_mean(policy, device=device)
     eval_cfg = rl_config_from_args(args, env_state_dim=env_state_dim)
@@ -342,6 +367,8 @@ def main() -> None:
         n_episodes=args.eval_episodes,
         seed=1000 + args.seed,
         condition_on_progress=args.condition_on_progress,
+        use_third_person=args.use_third_person,
+        visual_progress_condition=visual_progress_condition,
     )
     print("baseline ACT:", baseline)
 
@@ -355,9 +382,12 @@ def main() -> None:
         "config": {
             "image_size": args.image_size,
             "use_env_state": args.use_env_state,
+            "use_third_person": args.use_third_person,
+            "progress_use_env_state": progress_use_env_state,
+            "visual_progress_condition": visual_progress_condition,
             "use_vae": args.use_vae,
             "env_state_dim": env_state_dim,
-            "include_yaw": env_state_dim > 16,
+            "include_yaw": True,
             "grasp_mode": args.grasp_mode,
             "condition_on_progress": args.condition_on_progress,
             "randomize_background": args.randomize_background,
@@ -434,6 +464,7 @@ def main() -> None:
             config=eval_cfg,
             seed=2000 + args.seed,
             image_size=args.image_size,
+            use_third_person=args.use_third_person,
         )
         if is_recap:
             trainer = StackRecapGRPOTrainer(
@@ -449,6 +480,8 @@ def main() -> None:
                 smoothness_loss_weight=args.actor_smoothness_weight,
                 replay_capacity=args.replay_capacity,
                 condition_on_progress=args.condition_on_progress,
+                progress_head=progress_head,
+                use_predicted_progress=visual_progress_condition,
                 seed=args.seed,
             )
             demo_replay_count = trainer.add_demonstrations(
@@ -474,6 +507,8 @@ def main() -> None:
                 actor_lr=args.actor_lr,
                 critic_lr=args.critic_lr,
                 condition_on_progress=args.condition_on_progress,
+                progress_head=progress_head,
+                use_predicted_progress=visual_progress_condition,
             )
 
         best_actor_state = {
@@ -492,6 +527,8 @@ def main() -> None:
                 n_episodes=args.eval_episodes,
                 seed=1000 + args.seed,
                 condition_on_progress=args.condition_on_progress,
+                use_third_person=args.use_third_person,
+                visual_progress_condition=visual_progress_condition,
             )
             print(f"initial continued actor eval: {initial_actor_eval}")
             if selection_score(initial_actor_eval) > best_score:
@@ -566,6 +603,8 @@ def main() -> None:
                         n_episodes=min(8, args.eval_episodes),
                         seed=1000 + args.seed,
                         condition_on_progress=args.condition_on_progress,
+                        use_third_person=args.use_third_person,
+                        visual_progress_condition=visual_progress_condition,
                     )
                     print(f"interim ACT-RL eval: {interim}")
                     score = selection_score(interim)
@@ -590,6 +629,8 @@ def main() -> None:
             n_episodes=args.eval_episodes,
             seed=1000 + args.seed,
             condition_on_progress=args.condition_on_progress,
+            use_third_person=args.use_third_person,
+            visual_progress_condition=visual_progress_condition,
         )
         if selection_score(last_eval) > best_score:
             best_eval = last_eval
@@ -617,6 +658,8 @@ def main() -> None:
             n_episodes=args.eval_episodes,
             seed=1000 + args.seed,
             condition_on_progress=args.condition_on_progress,
+            use_third_person=args.use_third_person,
+            visual_progress_condition=visual_progress_condition,
         )
         print(f"single-pass ACT-RL eval: {single_pass_eval}")
         checkpoint["actor"] = actor.state_dict()

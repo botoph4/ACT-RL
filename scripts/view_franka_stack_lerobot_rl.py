@@ -40,6 +40,7 @@ from lerobot.utils.constants import OBS_ENV_STATE, OBS_STATE
 from src.franka_stack_env import (
     FrankaStackEnv,
     StackConfig,
+    ThirdPersonCameraRenderer,
     WristCameraRenderer,
     load_stack_model,
 )
@@ -48,6 +49,7 @@ from src.lerobot_stack_act import (
     IMAGE_KEY,
     PROGRESS_KEY,
     ROBOT_STATE_DIM,
+    THIRD_PERSON_IMAGE_KEY,
     raw_obs_to_policy_batch,
     unscale_actions,
 )
@@ -247,6 +249,14 @@ def main() -> None:
             done = False
             steps = 0
             wrist_renderer = WristCameraRenderer(model, size=bundle["image_size"])
+            third_person_renderer = (
+                ThirdPersonCameraRenderer(
+                    model,
+                    size=bundle["image_size"],
+                )
+                if bundle["use_third_person"]
+                else None
+            )
             wrist_view_renderer = (
                 WristCameraRenderer(model, size=args.wrist_view_size)
                 if not args.headless and args.wrist_view_size > 0
@@ -275,10 +285,32 @@ def main() -> None:
                             .float()
                             .unsqueeze(0),
                             IMAGE_KEY: image,
-                            PROGRESS_KEY: torch.tensor(
-                                [[env.progress()]], dtype=torch.float32
-                            ),
                         }
+                        if third_person_renderer is not None:
+                            third_rgb = third_person_renderer.render(env.data)
+                            raw_obs[THIRD_PERSON_IMAGE_KEY] = (
+                                torch.from_numpy(
+                                    third_rgb.transpose(2, 0, 1)
+                                )
+                                .float()
+                                .unsqueeze(0)
+                                / 255.0
+                            )
+                        head_obs = {
+                            key: value.to(device)
+                            for key, value in raw_obs.items()
+                        }
+                        predicted_progress = float(
+                            bundle["progress_head"](head_obs).item()
+                        )
+                        raw_obs[PROGRESS_KEY] = torch.tensor(
+                            [[
+                                predicted_progress
+                                if bundle["visual_progress_condition"]
+                                else env.progress()
+                            ]],
+                            dtype=torch.float32,
+                        )
                         policy_batch = raw_obs_to_policy_batch(
                             raw_obs,
                             device=device,
@@ -292,10 +324,6 @@ def main() -> None:
                             )
                             .cpu()
                             .numpy()
-                        )
-                        head_obs = {key: value.to(device) for key, value in raw_obs.items()}
-                        predicted_progress = float(
-                            bundle["progress_head"](head_obs).item()
                         )
                         chunk_index = 0
 
@@ -322,6 +350,8 @@ def main() -> None:
                             time.sleep(remaining)
             finally:
                 wrist_renderer.close()
+                if third_person_renderer is not None:
+                    third_person_renderer.close()
                 if wrist_view_renderer is not None:
                     wrist_view_renderer.close()
 

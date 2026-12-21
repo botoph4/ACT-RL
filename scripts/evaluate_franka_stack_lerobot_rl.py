@@ -143,6 +143,10 @@ def main() -> None:
             condition_on_progress=bundle["condition_on_progress"],
             exec_steps=exec_steps,
             chunk_size=bundle["chunk_size"],
+            use_third_person=bundle["use_third_person"],
+            visual_progress_condition=bundle[
+                "visual_progress_condition"
+            ],
         )
         results[policy_name] = metrics
         print(policy_name, metrics)
@@ -159,6 +163,10 @@ def main() -> None:
         "env_state_dim": bundle["env_state_dim"],
         "grasp_mode": bundle["grasp_mode"],
         "condition_on_progress": bundle["condition_on_progress"],
+        "use_third_person": bundle["use_third_person"],
+        "visual_progress_condition": bundle[
+            "visual_progress_condition"
+        ],
         "randomize_background": cfg.randomize_background,
         "chunk_size": bundle["chunk_size"],
         "exec_horizon": bundle["exec_horizon"],

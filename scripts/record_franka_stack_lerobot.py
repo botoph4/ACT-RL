@@ -5,13 +5,15 @@ Each episode executes the complete green -> red -> blue stacking sequence.
 Every frame records:
 
 * ``observation.state``: 7 Franka joint angles + finger opening;
-* ``observation.environment_state``: gripper, three blocks, stack target, grasp flag;
+* ``observation.environment_state``: gripper, known stack target, grasp flag;
 * ``observation.images.wrist``: offscreen wrist-camera RGB frame;
+* ``observation.images.third_person``: fixed front-oblique workspace RGB frame;
 * ``observation.progress``: supervised task-completion label in ``[0, 1]``;
 * ``action``: 7 joint targets + open/close command.
 
-The wrist image is rendered before ``env.step`` so the image, joint state and
-outgoing action describe the exact same control instant.
+Exact simulator block xyz and yaw are intentionally absent from the new
+dataset schema.  The two images are rendered before ``env.step`` so both
+views, the joint state and outgoing action describe the same control instant.
 
 Run with LeRobot 0.7:
 
@@ -50,11 +52,17 @@ from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from src.franka_stack_demos import generate_stack_demos
 from src.franka_stack_env import (
     CUBE_NAMES,
+    THIRD_PERSON_CAMERA_NAME,
     StackConfig,
+    ThirdPersonCameraRenderer,
     WristCameraRenderer,
+    env_state_dim,
     load_stack_model,
 )
-from src.lerobot_stack_act import ENV_STATE_DIM, ROBOT_STATE_DIM
+from src.lerobot_stack_act import (
+    ROBOT_STATE_DIM,
+    THIRD_PERSON_IMAGE_KEY,
+)
 
 
 TASK = "Stack the green, red, and blue 4 cm blocks: green bottom, red middle, blue top."
@@ -66,8 +74,24 @@ ACTION_KEY = "action"
 REPO_ID = "local/franka_stack_wrist"
 
 
-def build_features(image_size: int) -> dict:
-    return {
+def build_features(
+    image_size: int,
+    state_dim: int,
+    *,
+    include_block_state: bool,
+    include_third_person: bool,
+) -> dict:
+    env_names = ["gripper_x", "gripper_y", "gripper_z"]
+    if include_block_state:
+        env_names.extend(
+            f"{name}_{axis}"
+            for name in CUBE_NAMES
+            for axis in ("x", "y", "z")
+        )
+    env_names.extend(["stack_x", "stack_y", "stack_z", "grasped"])
+    if include_block_state:
+        env_names.extend(f"{name}_yaw" for name in CUBE_NAMES)
+    features = {
         STATE_KEY: {
             "dtype": "float32",
             "shape": (8,),
@@ -75,13 +99,8 @@ def build_features(image_size: int) -> dict:
         },
         ENV_STATE_KEY: {
             "dtype": "float32",
-            "shape": (ENV_STATE_DIM,),
-            "names": (
-                ["gripper_x", "gripper_y", "gripper_z"]
-                + [f"{name}_{axis}" for name in CUBE_NAMES for axis in ("x", "y", "z")]
-                + ["stack_x", "stack_y", "stack_z", "grasped"]
-                + [f"{name}_yaw" for name in CUBE_NAMES]
-            ),
+            "shape": (state_dim,),
+            "names": env_names,
         },
         IMAGE_KEY: {
             "dtype": "video",
@@ -99,6 +118,13 @@ def build_features(image_size: int) -> dict:
             "names": [f"joint_target_{i}" for i in range(1, 8)] + ["gripper_target"],
         },
     }
+    if include_third_person:
+        features[THIRD_PERSON_IMAGE_KEY] = {
+            "dtype": "video",
+            "shape": (image_size, image_size, 3),
+            "names": ["height", "width", "channels"],
+        }
+    return features
 
 
 def control_fps(config: StackConfig, model) -> int:
@@ -159,6 +185,26 @@ def parse_args() -> argparse.Namespace:
         default=False,
         help="choose a different muted floor/background colour for every episode",
     )
+    parser.add_argument(
+        "--include-block-state",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="include privileged exact block xyz/yaw in environment_state",
+    )
+    parser.add_argument(
+        "--use-third-person",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="record a second fixed front-oblique workspace camera",
+    )
+    parser.add_argument(
+        "--progress-values",
+        nargs=4,
+        type=float,
+        default=(0.0, 0.3, 0.6, 1.0),
+        metavar=("GREEN", "RED", "BLUE", "DONE"),
+        help="human-specified progress label for each completion milestone",
+    )
     parser.add_argument("--yaw-min", type=float, default=-math.pi)
     parser.add_argument("--yaw-max", type=float, default=math.pi)
     parser.add_argument(
@@ -195,6 +241,7 @@ def main() -> None:
         randomize=args.randomize,
         randomize_yaw=args.randomize_yaw,
         randomize_background=args.randomize_background,
+        include_block_state=args.include_block_state,
         include_yaw=True,
         grasp_mode=args.grasp_mode,
         yaw_range=(args.yaw_min, args.yaw_max),
@@ -203,11 +250,20 @@ def main() -> None:
     )
     model = load_stack_model()
     fps = control_fps(cfg, model)
+    state_dim = env_state_dim(
+        include_yaw=cfg.include_yaw,
+        include_block_state=cfg.include_block_state,
+    )
 
     dataset = LeRobotDataset.create(
         repo_id=args.repo_id,
         fps=fps,
-        features=build_features(args.image_size),
+        features=build_features(
+            args.image_size,
+            state_dim,
+            include_block_state=cfg.include_block_state,
+            include_third_person=args.use_third_person,
+        ),
         root=output,
         robot_type="franka",
         use_videos=True,
@@ -217,6 +273,7 @@ def main() -> None:
     )
 
     renderer: WristCameraRenderer | None = None
+    third_person_renderer: ThirdPersonCameraRenderer | None = None
     preview_frames: list[np.ndarray] = []
     preview_progress: set[float] = set()
     preview_targets = (0.0, 0.3, 0.6, 1.0)
@@ -230,10 +287,23 @@ def main() -> None:
     }
 
     def frame_callback(env, obs, action, progress, episode, step) -> None:
-        nonlocal renderer
+        nonlocal renderer, third_person_renderer
         if renderer is None:
             renderer = WristCameraRenderer(env.model, size=args.image_size)
+        if args.use_third_person and third_person_renderer is None:
+            third_person_renderer = ThirdPersonCameraRenderer(
+                env.model,
+                size=args.image_size,
+            )
         rgb = renderer.render(env.data)
+        if progress < 0.15:
+            progress_value = args.progress_values[0]
+        elif progress < 0.45:
+            progress_value = args.progress_values[1]
+        elif progress < 0.80:
+            progress_value = args.progress_values[2]
+        else:
+            progress_value = args.progress_values[3]
 
         if episode == 0:
             key = round(float(progress), 1)
@@ -241,25 +311,31 @@ def main() -> None:
                 preview_frames.append(rgb.copy())
                 preview_progress.add(key)
 
-        dataset.add_frame(
-            {
+        frame = {
                 STATE_KEY: torch.from_numpy(
                     np.asarray(obs[:ROBOT_STATE_DIM], dtype=np.float32)
                 ),
                 ENV_STATE_KEY: torch.from_numpy(
                     np.asarray(
                         obs[
-                            ROBOT_STATE_DIM : ROBOT_STATE_DIM + ENV_STATE_DIM
+                            ROBOT_STATE_DIM : ROBOT_STATE_DIM + state_dim
                         ],
                         dtype=np.float32,
                     )
                 ),
                 IMAGE_KEY: rgb,
-                PROGRESS_KEY: torch.tensor([progress], dtype=torch.float32),
+                PROGRESS_KEY: torch.tensor(
+                    [float(progress_value)],
+                    dtype=torch.float32,
+                ),
                 ACTION_KEY: torch.from_numpy(np.asarray(action, dtype=np.float32)),
                 "task": TASK,
             }
-        )
+        if third_person_renderer is not None:
+            frame[THIRD_PERSON_IMAGE_KEY] = third_person_renderer.render(
+                env.data
+            )
+        dataset.add_frame(frame)
         stats["frames"] += 1
 
     def step_callback(env, action) -> None:
@@ -272,7 +348,7 @@ def main() -> None:
             )
 
     def episode_end_callback(episode, env, success) -> None:
-        nonlocal renderer
+        nonlocal renderer, third_person_renderer
         if success or args.keep_failed:
             dataset.save_episode()
             stats["recorded"] += 1
@@ -285,6 +361,9 @@ def main() -> None:
         if renderer is not None:
             renderer.close()
             renderer = None
+        if third_person_renderer is not None:
+            third_person_renderer.close()
+            third_person_renderer = None
         print(
             f"episode {episode}: success={success} "
             f"saved={stats['recorded']} discarded={stats['discarded']} "
@@ -305,6 +384,8 @@ def main() -> None:
         dataset.finalize()
         if renderer is not None:
             renderer.close()
+        if third_person_renderer is not None:
+            third_person_renderer.close()
 
     # Re-open through the official reader to prove the dataset round-trips.
     loaded = LeRobotDataset(repo_id=args.repo_id, root=output)
@@ -312,6 +393,17 @@ def main() -> None:
     image = sample[IMAGE_KEY]
     if image.ndim != 3 or image.shape[0] != 3 or image.shape[1:] != (args.image_size, args.image_size):
         raise RuntimeError(f"Unexpected decoded wrist image shape: {tuple(image.shape)}")
+    if args.use_third_person:
+        third_image = sample[THIRD_PERSON_IMAGE_KEY]
+        if (
+            third_image.ndim != 3
+            or third_image.shape[0] != 3
+            or third_image.shape[1:] != (args.image_size, args.image_size)
+        ):
+            raise RuntimeError(
+                "Unexpected decoded third-person image shape: "
+                f"{tuple(third_image.shape)}"
+            )
 
     preview_path = output.parent / "wrist_preview.png"
     ordered_preview = [
@@ -330,16 +422,22 @@ def main() -> None:
         "control_dt_s": 1.0 / fps,
         "image_size": args.image_size,
         "camera": "wrist",
+        "third_person_camera": (
+            THIRD_PERSON_CAMERA_NAME if args.use_third_person else None
+        ),
         "grasp_mode": cfg.grasp_mode,
         "randomize": args.randomize,
         "randomize_yaw": args.randomize_yaw,
         "randomize_background": args.randomize_background,
+        "include_block_state": args.include_block_state,
+        "use_third_person": args.use_third_person,
+        "progress_values": [float(value) for value in args.progress_values],
         "background_colors": [
             [float(component) for component in color]
             for color in cfg.background_colors
         ],
         "yaw_range_rad": [args.yaw_min, args.yaw_max],
-        "env_state_dim": ENV_STATE_DIM,
+        "env_state_dim": state_dim,
         "grasp_alignment_tol_rad": math.radians(args.grasp_alignment_tol_deg),
         "grasp_attempts": grasp_attempts,
         "aligned_grasps": int(stats["aligned_grasps"]),

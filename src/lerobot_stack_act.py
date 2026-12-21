@@ -37,10 +37,12 @@ from .stack_image_augment import ImageAugmentConfig, augment_wrist_images
 
 
 IMAGE_KEY = "observation.images.wrist"
+THIRD_PERSON_IMAGE_KEY = "observation.images.third_person"
 PROGRESS_KEY = "observation.progress"
 
 ROBOT_STATE_DIM = 8  # 7 arm joints + finger opening
 ENV_STATE_DIM = 19  # gripper (3) + blocks (9) + target (3) + grasped (1) + yaws (3)
+OBSERVABLE_ENV_STATE_DIM = 7  # gripper (3) + target (3) + grasped (1)
 ACTION_DIM = 8
 CHUNK = int(os.environ.get("LEROBOT_STACK_CHUNK_SIZE", "8"))
 EXEC = int(os.environ.get("LEROBOT_STACK_EXEC_STEPS", "6"))
@@ -79,6 +81,7 @@ def build_stack_act_config(
     use_env_state: bool = True,
     env_state_dim: int = ENV_STATE_DIM,
     condition_on_progress: bool = False,
+    use_third_person: bool = False,
     use_vae: bool = True,
     dim_model: int = 128,
     n_encoder_layers: int = 2,
@@ -92,6 +95,11 @@ def build_stack_act_config(
         OBS_STATE: PolicyFeature(FeatureType.STATE, (ROBOT_STATE_DIM,)),
         IMAGE_KEY: PolicyFeature(FeatureType.VISUAL, (3, image_size, image_size)),
     }
+    if use_third_person:
+        input_features[THIRD_PERSON_IMAGE_KEY] = PolicyFeature(
+            FeatureType.VISUAL,
+            (3, image_size, image_size),
+        )
     if use_env_state:
         conditioned_dim = env_state_dim + (
             PROGRESS_CONDITION_DIM if condition_on_progress else 0
@@ -153,17 +161,30 @@ def raw_obs_to_policy_batch(
         raise ValueError(f"Expected state (B, {ROBOT_STATE_DIM}), got {tuple(state.shape)}")
     state = state * STATE_SCALE.to(state.device)
 
-    image = _as_tensor(raw_obs[IMAGE_KEY], device)
-    if image.dtype == torch.uint8:
-        image = image.float() / 255.0
-    else:
-        image = image.float()
-    image = (image - IMAGE_MEAN.to(image.device)) / IMAGE_STD.to(image.device)
+    def normalize_image(key: str) -> torch.Tensor:
+        image = _as_tensor(raw_obs[key], device)
+        if image.dtype == torch.uint8:
+            image = image.float() / 255.0
+        else:
+            image = image.float()
+        return (
+            image - IMAGE_MEAN.to(image.device)
+        ) / IMAGE_STD.to(image.device)
 
+    image = normalize_image(IMAGE_KEY)
+    image_list = [image]
+    image_features: dict[str, torch.Tensor] = {IMAGE_KEY: image}
+    if (
+        THIRD_PERSON_IMAGE_KEY in raw_obs
+        and raw_obs[THIRD_PERSON_IMAGE_KEY] is not None
+    ):
+        third_person = normalize_image(THIRD_PERSON_IMAGE_KEY)
+        image_list.append(third_person)
+        image_features[THIRD_PERSON_IMAGE_KEY] = third_person
     batch: dict[str, torch.Tensor] = {
         OBS_STATE: state,
-        IMAGE_KEY: image,
-        OBS_IMAGES: [image],
+        **image_features,
+        OBS_IMAGES: image_list,
     }
     if OBS_ENV_STATE in raw_obs and raw_obs[OBS_ENV_STATE] is not None:
         env_state = _as_tensor(raw_obs[OBS_ENV_STATE], device).float()
@@ -224,6 +245,7 @@ class StackDatasetArrays:
     fps: int
     image_size: int
     episode_count: int
+    third_person_images: torch.Tensor | None = None  # uint8 NCHW
 
     @property
     def frame_count(self) -> int:
@@ -243,6 +265,7 @@ class DaggerSamples:
     images: torch.Tensor  # uint8 NCHW
     actions: torch.Tensor  # physical units, [N, CHUNK, ACTION_DIM]
     progress: torch.Tensor
+    third_person_images: torch.Tensor | None = None  # uint8 NCHW
 
     @property
     def sample_count(self) -> int:
@@ -265,16 +288,30 @@ def load_stack_dataset(
     ]
     if missing:
         raise ValueError(f"Dataset is missing required features: {missing}")
+    has_third_person = THIRD_PERSON_IMAGE_KEY in ds.meta.features
 
     ep_states, ep_envs, ep_images, ep_progress, ep_actions, lengths = [], [], [], [], [], []
+    ep_third_person: list[torch.Tensor] = []
     current_episode: int | None = None
     current: dict[str, list[torch.Tensor]] = {
         "state": [],
         "env": [],
         "image": [],
+        "third_person_image": [],
         "progress": [],
         "action": [],
     }
+
+    def image_to_u8(item: dict[str, Any], key: str) -> torch.Tensor:
+        img = item[key].detach().cpu().float()
+        if tuple(img.shape[-2:]) != (image_size, image_size):
+            img = F.interpolate(
+                img.unsqueeze(0),
+                size=(image_size, image_size),
+                mode="bilinear",
+                align_corners=False,
+            ).squeeze(0)
+        return (img.clamp(0.0, 1.0) * 255.0).round().to(torch.uint8)
 
     def flush_episode() -> None:
         nonlocal current_episode, current
@@ -283,6 +320,10 @@ def load_stack_dataset(
         ep_states.append(torch.stack(current["state"]))
         ep_envs.append(torch.stack(current["env"]))
         ep_images.append(torch.stack(current["image"]))
+        if has_third_person:
+            ep_third_person.append(
+                torch.stack(current["third_person_image"])
+            )
         ep_progress.append(torch.stack(current["progress"]))
         ep_actions.append(torch.stack(current["action"]))
         lengths.append(len(current["state"]))
@@ -290,6 +331,7 @@ def load_stack_dataset(
             "state": [],
             "env": [],
             "image": [],
+            "third_person_image": [],
             "progress": [],
             "action": [],
         }
@@ -305,19 +347,15 @@ def load_stack_dataset(
         elif episode != current_episode:
             flush_episode()
             current_episode = episode
-        img = item[IMAGE_KEY].detach().cpu().float()
-        if tuple(img.shape[-2:]) != (image_size, image_size):
-            img = F.interpolate(
-                img.unsqueeze(0),
-                size=(image_size, image_size),
-                mode="bilinear",
-                align_corners=False,
-            ).squeeze(0)
-        img_u8 = (img.clamp(0.0, 1.0) * 255.0).round().to(torch.uint8)
+        img_u8 = image_to_u8(item, IMAGE_KEY)
 
         current["state"].append(item[OBS_STATE].detach().cpu().float())
         current["env"].append(item[OBS_ENV_STATE].detach().cpu().float())
         current["image"].append(img_u8)
+        if has_third_person:
+            current["third_person_image"].append(
+                image_to_u8(item, THIRD_PERSON_IMAGE_KEY)
+            )
         current["progress"].append(
             item[PROGRESS_KEY].detach().cpu().float().reshape(1)
         )
@@ -330,6 +368,9 @@ def load_stack_dataset(
     states = torch.cat(ep_states)
     env_states = torch.cat(ep_envs)
     images = torch.cat(ep_images)
+    third_person_images = (
+        torch.cat(ep_third_person) if has_third_person else None
+    )
     progress = torch.cat(ep_progress)
     actions = torch.cat(ep_actions)
 
@@ -356,6 +397,7 @@ def load_stack_dataset(
         fps=int(ds.meta.fps),
         image_size=int(image_size),
         episode_count=len(lengths),
+        third_person_images=third_person_images,
     )
 
 
@@ -365,18 +407,55 @@ def _make_bc_batch(
     device: str | torch.device,
     condition_on_progress: bool = False,
     image_augment: ImageAugmentConfig | None = None,
+    progress_head: nn.Module | None = None,
+    use_predicted_progress: bool = False,
 ) -> dict[str, torch.Tensor]:
     starts = data.chunk_indices[sample_ids, 0]
     images = data.images[starts].float() / 255.0
     if image_augment is not None:
         images = augment_wrist_images(images, image_augment)
+    third_person_images = None
+    if data.third_person_images is not None:
+        third_person_images = data.third_person_images[starts].float() / 255.0
+        if image_augment is not None:
+            third_person_images = augment_wrist_images(
+                third_person_images,
+                image_augment,
+            )
     raw_obs = {
         OBS_STATE: data.states[starts],
         OBS_ENV_STATE: data.env_states[starts],
         IMAGE_KEY: images,
     }
+    if third_person_images is not None:
+        raw_obs[THIRD_PERSON_IMAGE_KEY] = third_person_images
     if condition_on_progress:
-        raw_obs[PROGRESS_KEY] = data.progress[starts]
+        if use_predicted_progress:
+            if progress_head is None:
+                raise ValueError(
+                    "use_predicted_progress requires a supervised progress_head"
+                )
+            head_obs = {
+                OBS_STATE: data.states[starts].to(device),
+                **{
+                    key: value.to(device)
+                    for key, value in raw_obs.items()
+                    if key
+                    in (
+                        OBS_STATE,
+                        OBS_ENV_STATE,
+                        IMAGE_KEY,
+                        THIRD_PERSON_IMAGE_KEY,
+                    )
+                },
+            }
+            with torch.no_grad():
+                raw_obs[PROGRESS_KEY] = progress_head(head_obs).reshape(
+                    len(sample_ids),
+                    1,
+                )
+        else:
+            raw_obs[PROGRESS_KEY] = data.progress[starts]
     action_ids = data.chunk_indices[sample_ids]
     actions = data.actions[action_ids]
     action_is_pad = ~data.chunk_mask[sample_ids]
@@ -399,11 +478,21 @@ def _make_dagger_batch(
     images = samples.images[sample_ids].float() / 255.0
     if image_augment is not None:
         images = augment_wrist_images(images, image_augment)
+    third_person_images = None
+    if samples.third_person_images is not None:
+        third_person_images = samples.third_person_images[sample_ids].float() / 255.0
+        if image_augment is not None:
+            third_person_images = augment_wrist_images(
+                third_person_images,
+                image_augment,
+            )
     raw_obs = {
         OBS_STATE: samples.states[sample_ids],
         OBS_ENV_STATE: samples.env_states[sample_ids],
         IMAGE_KEY: images,
     }
+    if third_person_images is not None:
+        raw_obs[THIRD_PERSON_IMAGE_KEY] = third_person_images
     if condition_on_progress:
         raw_obs[PROGRESS_KEY] = samples.progress[sample_ids]
     return raw_obs_to_policy_batch(
@@ -479,6 +568,8 @@ def train_bc(
     dagger_samples: DaggerSamples | None = None,
     dagger_repeat: int = 1,
     image_augment: ImageAugmentConfig | None = None,
+    progress_head: nn.Module | None = None,
+    use_predicted_progress: bool = False,
 ) -> dict[str, list[float]]:
     """Behavior-clone ACT, emphasizing grasp/release alignment chunks."""
     optimizer = torch.optim.AdamW(
@@ -535,6 +626,8 @@ def train_bc(
                 device,
                 condition_on_progress=condition_on_progress,
                 image_augment=image_augment,
+                progress_head=progress_head,
+                use_predicted_progress=use_predicted_progress,
             )
             l1_loss, raw_l1, kld_loss = _optimise_bc_batch(
                 policy,
@@ -823,16 +916,23 @@ class LeRobotWristChunkActor(nn.Module):
 
 
 class WristProgressHead(nn.Module):
-    """Supervised 0-1 completion head using joints, camera, and optional env state."""
+    """Supervised 0-1 completion/value head from robot state and camera views.
+
+    New dual-view models use wrist + third-person images and do not consume
+    privileged block poses or yaw.  ``use_env_state`` and the single-camera
+    path remain for loading legacy checkpoints.
+    """
 
     def __init__(
         self,
         use_env_state: bool = True,
         hidden: int = 64,
         env_state_dim: int = ENV_STATE_DIM,
+        use_third_person: bool = False,
     ):
         super().__init__()
         self.use_env_state = use_env_state
+        self.use_third_person = bool(use_third_person)
         self.register_buffer("state_scale", STATE_SCALE.view(1, -1))
         self.register_buffer("image_mean", IMAGE_MEAN)
         self.register_buffer("image_std", IMAGE_STD)
@@ -849,7 +949,16 @@ class WristProgressHead(nn.Module):
             nn.AdaptiveAvgPool2d(2),
             nn.Flatten(),
         )
-        feature_dim = ROBOT_STATE_DIM + (env_state_dim if use_env_state else 0) + 32 * 4
+        self.third_image_net = (
+            copy.deepcopy(self.image_net)
+            if self.use_third_person
+            else None
+        )
+        feature_dim = (
+            ROBOT_STATE_DIM
+            + (env_state_dim if use_env_state else 0)
+            + 32 * 4 * (2 if self.use_third_person else 1)
+        )
         self.net = nn.Sequential(
             nn.Linear(feature_dim, hidden),
             nn.ReLU(),
@@ -868,9 +977,24 @@ class WristProgressHead(nn.Module):
             image = image.float()
         image = (image - self.image_mean) / self.image_std
         features = [state, self.image_net(image)]
+        if self.use_third_person:
+            third_person = raw_obs[THIRD_PERSON_IMAGE_KEY]
+            if third_person.dtype == torch.uint8:
+                third_person = third_person.float() / 255.0
+            else:
+                third_person = third_person.float()
+            third_person = (
+                third_person - self.image_mean
+            ) / self.image_std
+            features.append(self.third_image_net(third_person))
         if self.use_env_state:
             features.append(raw_obs[OBS_ENV_STATE].float())
         return self.net(torch.cat(features, dim=-1))
+
+
+# New dual-camera checkpoints use this more accurate name.  Keep the original
+# class name as an alias so existing checkpoint loading code stays compatible.
+StackProgressHead = WristProgressHead
 
 
 def train_progress_head(
@@ -882,9 +1006,11 @@ def train_progress_head(
     batch_size: int = 128,
     learning_rate: float = 1e-3,
 ) -> tuple[WristProgressHead, list[float]]:
+    use_third_person = data.third_person_images is not None
     head = WristProgressHead(
         use_env_state=use_env_state,
         env_state_dim=int(data.env_states.shape[1]),
+        use_third_person=use_third_person,
     ).to(device)
     optimizer = torch.optim.Adam(head.parameters(), lr=learning_rate)
     n = data.frame_count
@@ -901,6 +1027,14 @@ def train_progress_head(
                 OBS_ENV_STATE: data.env_states[ids].to(device),
                 IMAGE_KEY: data.images[ids].to(device).float() / 255.0,
             }
+            if use_third_person:
+                assert data.third_person_images is not None
+                raw_obs[THIRD_PERSON_IMAGE_KEY] = (
+                    data.third_person_images[ids]
+                    .to(device)
+                    .float()
+                    / 255.0
+                )
             target = data.progress[ids].to(device)
             pred = head(raw_obs)
             mse = F.mse_loss(pred, target)
@@ -938,6 +1072,13 @@ def evaluate_progress_head(
             OBS_ENV_STATE: data.env_states[ids].to(device),
             IMAGE_KEY: data.images[ids].to(device).float() / 255.0,
         }
+        if data.third_person_images is not None:
+            raw_obs[THIRD_PERSON_IMAGE_KEY] = (
+                data.third_person_images[ids]
+                .to(device)
+                .float()
+                / 255.0
+            )
         pred = head(raw_obs)
         target = data.progress[ids].to(device)
         abs_err += float((pred - target).abs().sum().item())

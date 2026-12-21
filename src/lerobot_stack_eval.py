@@ -15,6 +15,7 @@ from lerobot.utils.constants import OBS_ENV_STATE, OBS_STATE
 from .franka_stack_env import (
     FrankaStackEnv,
     StackConfig,
+    ThirdPersonCameraRenderer,
     WristCameraRenderer,
     load_stack_model,
 )
@@ -24,6 +25,7 @@ from .lerobot_stack_act import (
     IMAGE_KEY,
     PROGRESS_KEY,
     ROBOT_STATE_DIM,
+    THIRD_PERSON_IMAGE_KEY,
     LeRobotWristChunkActor,
     WristProgressHead,
     build_stack_act_config,
@@ -47,6 +49,8 @@ def evaluate_policy(
     chunk_size: int | None = None,
     temporal_ensemble_coeff: float | None = None,
     condition_on_progress: bool = False,
+    use_third_person: bool = False,
+    visual_progress_condition: bool = False,
 ) -> dict[str, float]:
     """Run deterministic chunked inference and collect task/smoothness metrics."""
     if n_episodes < 1:
@@ -85,6 +89,11 @@ def evaluate_policy(
         # A fresh renderer per episode prevents MuJoCo's internal offscreen
         # state from leaking across resets and making repeated seeds diverge.
         renderer = WristCameraRenderer(model, size=image_size)
+        third_person_renderer = (
+            ThirdPersonCameraRenderer(model, size=image_size)
+            if use_third_person
+            else None
+        )
         try:
             env = FrankaStackEnv(config, seed=seed + i, model=model)
             obs = env.reset(seed=seed + i)
@@ -115,8 +124,28 @@ def evaluate_policy(
                     .float()
                     .unsqueeze(0),
                     IMAGE_KEY: image,
-                    PROGRESS_KEY: torch.tensor([[env.progress()]], dtype=torch.float32),
                 }
+                if third_person_renderer is not None:
+                    third_rgb = third_person_renderer.render(env.data)
+                    raw_obs[THIRD_PERSON_IMAGE_KEY] = (
+                        torch.from_numpy(third_rgb.transpose(2, 0, 1))
+                        .float()
+                        .unsqueeze(0)
+                        / 255.0
+                    )
+                head_obs = {
+                    key: value.to(device) for key, value in raw_obs.items()
+                }
+                pred_progress = float(progress_head(head_obs).item())
+                progress_for_policy = (
+                    pred_progress
+                    if visual_progress_condition
+                    else float(env.progress())
+                )
+                raw_obs[PROGRESS_KEY] = torch.tensor(
+                    [[progress_for_policy]],
+                    dtype=torch.float32,
+                )
                 policy_batch = raw_obs_to_policy_batch(
                     raw_obs,
                     device=device,
@@ -132,8 +161,6 @@ def evaluate_policy(
                     chunk_scaled = mean_fn(policy_batch)[0, :n_exec]
                     chunk_raw = unscale_actions(chunk_scaled).cpu().numpy()
 
-                head_obs = {key: value.to(device) for key, value in raw_obs.items()}
-                pred_progress = float(progress_head(head_obs).item())
                 progress_sum += abs(pred_progress - env.progress())
                 progress_count += 1
 
@@ -179,6 +206,8 @@ def evaluate_policy(
             final_progress.append(env.progress())
         finally:
             renderer.close()
+            if third_person_renderer is not None:
+                third_person_renderer.close()
 
     return {
         "success_rate": successes / n_episodes,
@@ -245,6 +274,18 @@ def load_stack_checkpoint(
         checkpoint_config.get("randomize_background", False)
     )
     image_augment = bool(checkpoint_config.get("image_augment", False))
+    use_third_person = bool(
+        checkpoint_config.get("use_third_person", False)
+    )
+    progress_use_env_state = bool(
+        checkpoint_config.get(
+            "progress_use_env_state",
+            use_env_state and not use_third_person,
+        )
+    )
+    visual_progress_condition = bool(
+        checkpoint_config.get("visual_progress_condition", False)
+    )
     chunk_size = int(checkpoint_config.get("chunk_size", CHUNK))
     exec_horizon = int(checkpoint_config.get("exec_horizon", EXEC))
 
@@ -254,6 +295,7 @@ def load_stack_checkpoint(
         use_env_state=use_env_state,
         env_state_dim=env_state_dim,
         condition_on_progress=condition_on_progress,
+        use_third_person=use_third_person,
         chunk_size=chunk_size,
         exec_horizon=exec_horizon,
         use_vae=use_vae,
@@ -264,8 +306,9 @@ def load_stack_checkpoint(
     reference_mean = make_reference_mean(policy, device=device)
 
     progress_head = WristProgressHead(
-        use_env_state=use_env_state,
+        use_env_state=progress_use_env_state,
         env_state_dim=env_state_dim,
+        use_third_person=use_third_person,
     ).to(device)
     if "progress_head" in checkpoint:
         progress_head.load_state_dict(checkpoint["progress_head"])
@@ -313,11 +356,16 @@ def load_stack_checkpoint(
         "actor": actor,
         "image_size": image_size,
         "env_state_dim": env_state_dim,
-        "include_yaw": env_state_dim > 16,
+        "include_yaw": bool(
+            checkpoint_config.get("include_yaw", env_state_dim > 16)
+        ),
         "grasp_mode": grasp_mode,
         "condition_on_progress": condition_on_progress,
         "randomize_background": randomize_background,
         "image_augment": image_augment,
+        "use_third_person": use_third_person,
+        "progress_use_env_state": progress_use_env_state,
+        "visual_progress_condition": visual_progress_condition,
         "chunk_size": chunk_size,
         "exec_horizon": exec_horizon,
         "use_env_state": use_env_state,

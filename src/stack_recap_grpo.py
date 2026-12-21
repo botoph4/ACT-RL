@@ -31,6 +31,7 @@ from .lerobot_stack_act import (
     PROGRESS_KEY,
     ROBOT_STATE_DIM,
     StackDatasetArrays,
+    THIRD_PERSON_IMAGE_KEY,
     LeRobotWristChunkActor,
     raw_obs_to_policy_batch,
     unscale_actions,
@@ -58,7 +59,11 @@ def _obs_numpy_to_raw(
     raw: dict[str, torch.Tensor] = {}
     for key, value in obs.items():
         tensor = torch.from_numpy(np.asarray(value)).to(device)
-        raw[key] = tensor if key == IMAGE_KEY else tensor.float()
+        raw[key] = (
+            tensor
+            if key in (IMAGE_KEY, THIRD_PERSON_IMAGE_KEY)
+            else tensor.float()
+        )
     return raw
 
 
@@ -92,6 +97,33 @@ def _flatten_obs(obs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     first = next(iter(obs.values()))
     count = int(first.shape[0] * first.shape[1])
     return {key: value.reshape(count, *value.shape[2:]) for key, value in obs.items()}
+
+
+def _conditioned_policy_batch(
+    raw_obs: dict[str, torch.Tensor],
+    *,
+    device: str | torch.device,
+    condition_on_progress: bool,
+    progress_head: nn.Module | None,
+    use_predicted_progress: bool,
+) -> dict[str, torch.Tensor]:
+    if use_predicted_progress:
+        if progress_head is None:
+            raise ValueError(
+                "use_predicted_progress requires a supervised progress_head"
+            )
+        head_obs = {
+            key: value.to(device) for key, value in raw_obs.items()
+        }
+        with torch.no_grad():
+            predicted = progress_head(head_obs).reshape(-1, 1)
+        raw_obs = dict(raw_obs)
+        raw_obs[PROGRESS_KEY] = predicted.to(device)
+    return raw_obs_to_policy_batch(
+        raw_obs,
+        device=device,
+        condition_on_progress=condition_on_progress,
+    )
 
 
 def _critic_values(
@@ -212,6 +244,8 @@ class StackRecapGRPOTrainer:
         env_state_dim: int | None = None,
         smoothness_loss_weight: float = 0.0,
         condition_on_progress: bool = False,
+        progress_head: nn.Module | None = None,
+        use_predicted_progress: bool = False,
     ):
         if getattr(actor, "num_advantage_classes", 0) < 3:
             raise ValueError(
@@ -236,6 +270,8 @@ class StackRecapGRPOTrainer:
         self.behavior_loss_weight = float(behavior_loss_weight)
         self.smoothness_loss_weight = float(smoothness_loss_weight)
         self.condition_on_progress = bool(condition_on_progress)
+        self.progress_head = progress_head
+        self.use_predicted_progress = bool(use_predicted_progress)
         self.critic = StackCritic(
             input_dim=ROBOT_STATE_DIM + self.env_state_dim + 1,
             hidden=critic_hidden,
@@ -274,6 +310,10 @@ class StackRecapGRPOTrainer:
             IMAGE_KEY: data.images[starts],
             PROGRESS_KEY: data.progress[starts],
         }
+        if data.third_person_images is not None:
+            raw_obs[THIRD_PERSON_IMAGE_KEY] = (
+                data.third_person_images[starts]
+            )
         actions = data.actions[action_ids] * ACTION_SCALE
         label = (
             self.actor.neutral_advantage_class
@@ -309,10 +349,12 @@ class StackRecapGRPOTrainer:
 
         for _ in range(self.horizon):
             obs_raw = _obs_numpy_to_raw(self.env.observe_batch(), self.device)
-            policy_batch = raw_obs_to_policy_batch(
+            policy_batch = _conditioned_policy_batch(
                 obs_raw,
                 device=self.device,
                 condition_on_progress=self.condition_on_progress,
+                progress_head=self.progress_head,
+                use_predicted_progress=self.use_predicted_progress,
             )
             with torch.no_grad():
                 chunks, logp = self.actor.sample(
@@ -425,10 +467,12 @@ class StackRecapGRPOTrainer:
         smoothness_losses: list[float] = []
         for _ in range(epochs):
             batch = self.replay.sample(batch_size, self.rng)
-            policy_batch = raw_obs_to_policy_batch(
+            policy_batch = _conditioned_policy_batch(
                 batch["obs"],
                 device=self.device,
                 condition_on_progress=self.condition_on_progress,
+                progress_head=self.progress_head,
+                use_predicted_progress=self.use_predicted_progress,
             )
             labels = batch["advantage_class"].to(self.device)
             actions = batch["actions"].to(self.device)
@@ -513,10 +557,12 @@ class StackRecapGRPOTrainer:
                 final_vec: dict[str, torch.Tensor] | None = None
 
                 for stage in range(rollout_chunks):
-                    policy_batch = raw_obs_to_policy_batch(
+                    policy_batch = _conditioned_policy_batch(
                         obs_raw,
                         device=self.device,
                         condition_on_progress=self.condition_on_progress,
+                        progress_head=self.progress_head,
+                        use_predicted_progress=self.use_predicted_progress,
                     )
                     with torch.no_grad():
                         chunks, logp = self.actor.sample(
@@ -600,10 +646,12 @@ class StackRecapGRPOTrainer:
             for start in range(0, total, batch_size):
                 ids = permutation[start : start + batch_size]
                 raw_mini = {key: value[ids] for key, value in obs.items()}
-                policy_batch = raw_obs_to_policy_batch(
+                policy_batch = _conditioned_policy_batch(
                     raw_mini,
                     device=self.device,
                     condition_on_progress=self.condition_on_progress,
+                    progress_head=self.progress_head,
+                    use_predicted_progress=self.use_predicted_progress,
                 )
                 new_logp = self.actor.log_prob(
                     policy_batch,
