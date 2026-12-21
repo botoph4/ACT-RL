@@ -126,6 +126,30 @@ def wrist_overlay_rect(viewport, requested_size: int, margin: int = 16):
     )
 
 
+def dual_camera_overlay_rects(
+    viewport,
+    requested_size: int,
+    margin: int = 16,
+    gap: int = 12,
+):
+    """Place wrist (left) and third-person (right) overlays at bottom-right."""
+    max_by_height = max(1, int(viewport.height) - 2 * margin)
+    max_by_width = max(
+        1,
+        (int(viewport.width) - 2 * margin - gap) // 2,
+    )
+    overlay_size = max(
+        1,
+        min(int(requested_size), max_by_height, max_by_width),
+    )
+    right_x = max(margin, int(viewport.width) - overlay_size - margin)
+    wrist_x = max(margin, right_x - gap - overlay_size)
+    return (
+        mujoco.MjrRect(wrist_x, margin, overlay_size, overlay_size),
+        mujoco.MjrRect(right_x, margin, overlay_size, overlay_size),
+    )
+
+
 def resize_square_rgb(image: np.ndarray, size: int) -> np.ndarray:
     """Exact square downsample without changing aspect ratio."""
     if image.shape[0] == size and image.shape[1] == size:
@@ -145,17 +169,49 @@ def sync_viewer(
     steps: int,
     predicted_progress: float,
     wrist_renderer: WristCameraRenderer | None = None,
+    third_person_renderer: ThirdPersonCameraRenderer | None = None,
     success: bool = False,
 ) -> None:
-    if wrist_renderer is not None:
+    images: list[tuple[mujoco.MjrRect, np.ndarray]] = []
+    if wrist_renderer is not None and third_person_renderer is not None:
+        wrist_rgb = wrist_renderer.render(env.data)
+        third_rgb = third_person_renderer.render(env.data)
+        wrist_rect, third_rect = dual_camera_overlay_rects(
+            viewer.viewport,
+            wrist_rgb.shape[0],
+        )
+        images = [
+            (
+                wrist_rect,
+                resize_square_rgb(wrist_rgb, int(wrist_rect.width)),
+            ),
+            (
+                third_rect,
+                resize_square_rgb(third_rgb, int(third_rect.width)),
+            ),
+        ]
+    elif wrist_renderer is not None:
         wrist_rgb = wrist_renderer.render(env.data)
         image_rect = wrist_overlay_rect(
             viewer.viewport,
             wrist_rgb.shape[0],
         )
-        wrist_rgb = resize_square_rgb(wrist_rgb, int(image_rect.width))
-        viewer.set_images((image_rect, wrist_rgb))
+        images = [
+            (
+                image_rect,
+                resize_square_rgb(wrist_rgb, int(image_rect.width)),
+            )
+        ]
+    if images:
+        # MuJoCo's native Handle expects a list for multiple overlays.  A tuple
+        # is reserved for the single (rect, image) shorthand.
+        viewer.set_images(images)
     font = mujoco.mjtFontScale.mjFONTSCALE_100
+    pip_label = (
+        "PiP: wrist (left) | third-person (right)"
+        if wrist_renderer is not None and third_person_renderer is not None
+        else "PiP: wrist"
+    )
     viewer.set_texts(
         [
             (
@@ -167,8 +223,8 @@ def sync_viewer(
             (
                 font,
                 mujoco.mjtGridPos.mjGRID_TOPRIGHT,
-                f"progress actual: {env.progress():.2f}",
-                f"predicted: {predicted_progress:.2f}",
+                f"progress actual: {env.progress():.2f}\npredicted: {predicted_progress:.2f}",
+                pip_label,
             ),
             (
                 font,
@@ -263,6 +319,15 @@ def main() -> None:
                 if not args.headless and args.wrist_view_size > 0
                 else None
             )
+            third_person_view_renderer = (
+                ThirdPersonCameraRenderer(model, size=args.wrist_view_size)
+                if (
+                    not args.headless
+                    and args.wrist_view_size > 0
+                    and third_person_renderer is not None
+                )
+                else None
+            )
 
             chunk = None
             chunk_index = exec_horizon
@@ -345,6 +410,7 @@ def main() -> None:
                             steps=steps,
                             predicted_progress=predicted_progress,
                             wrist_renderer=wrist_view_renderer,
+                            third_person_renderer=third_person_view_renderer,
                         )
                         remaining = 1.0 / args.fps - (time.perf_counter() - tick)
                         if remaining > 0:
@@ -355,6 +421,8 @@ def main() -> None:
                     third_person_renderer.close()
                 if wrist_view_renderer is not None:
                     wrist_view_renderer.close()
+                if third_person_view_renderer is not None:
+                    third_person_view_renderer.close()
 
             ok = env.success()
             total_success += int(ok)
@@ -373,6 +441,7 @@ def main() -> None:
                     steps=steps,
                     predicted_progress=predicted_progress,
                     wrist_renderer=None,
+                    third_person_renderer=None,
                     success=ok,
                 )
                 time.sleep(0.3)

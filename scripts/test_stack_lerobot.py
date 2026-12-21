@@ -59,6 +59,7 @@ from src.stack_recovery import ScriptedRecoveryPlanner
 from src.stack_rl import FrankaStackWristVectorEnv, chunk_smoothness_loss
 from src.stack_image_augment import ImageAugmentConfig, augment_wrist_images
 from scripts.view_franka_stack_lerobot_rl import (
+    dual_camera_overlay_rects,
     resize_square_rgb,
     sync_viewer,
     wrist_overlay_rect,
@@ -487,6 +488,9 @@ def test_viewer_overlay_layout() -> None:
     viewport = SimpleNamespace(width=1200, height=900)
     rect = wrist_overlay_rect(viewport, 320)
     assert (rect.left, rect.bottom, rect.width, rect.height) == (864, 16, 320, 320)
+    wrist_rect, third_rect = dual_camera_overlay_rects(viewport, 320)
+    assert (wrist_rect.left, wrist_rect.bottom, wrist_rect.width) == (532, 16, 320)
+    assert (third_rect.left, third_rect.bottom, third_rect.width) == (864, 16, 320)
     sample = np.zeros((320, 320, 3), dtype=np.uint8)
     assert resize_square_rgb(sample, 192).shape == (192, 192, 3)
 
@@ -506,6 +510,7 @@ def test_viewer_overlay_layout() -> None:
             pass
 
     renderer = SimpleNamespace(render=lambda _data: sample)
+    third_renderer = SimpleNamespace(render=lambda _data: sample + 1)
     env = SimpleNamespace(
         progress=lambda: 0.3,
         _grasped_name="red_box",
@@ -521,10 +526,15 @@ def test_viewer_overlay_layout() -> None:
         steps=42,
         predicted_progress=0.31,
         wrist_renderer=renderer,
+        third_person_renderer=third_renderer,
         success=False,
     )
-    assert viewer.images[0].left == 864
-    assert viewer.images[1].shape == (320, 320, 3)
+    assert isinstance(viewer.images, list)
+    assert len(viewer.images) == 2
+    assert viewer.images[0][0].left == 532
+    assert viewer.images[1][0].left == 864
+    assert viewer.images[0][1].shape == (320, 320, 3)
+    assert viewer.images[1][1].shape == (320, 320, 3)
     grid_positions = [item[1] for item in viewer.texts]
     assert len(grid_positions) == len(set(grid_positions)) == 3
     assert set(grid_positions) == {
