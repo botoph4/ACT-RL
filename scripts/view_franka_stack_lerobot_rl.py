@@ -68,6 +68,11 @@ def parse_args() -> argparse.Namespace:
         choices=["act", "act_rl", "act_rl_single_pass"],
         default="act_rl_single_pass",
     )
+    parser.add_argument(
+        "--label",
+        default=None,
+        help="optional route label shown in the viewer instead of --policy",
+    )
     parser.add_argument("--episodes", type=int, default=3)
     parser.add_argument("--seed", type=int, default=1000)
     parser.add_argument(
@@ -404,7 +409,7 @@ def main() -> None:
                         sync_viewer(
                             viewer,
                             env,
-                            policy=args.policy,
+                            policy=args.label or args.policy,
                             episode=episode + 1,
                             episodes=args.episodes,
                             steps=steps,
@@ -435,7 +440,7 @@ def main() -> None:
                 sync_viewer(
                     viewer,
                     env,
-                    policy=args.policy,
+                    policy=args.label or args.policy,
                     episode=episode + 1,
                     episodes=args.episodes,
                     steps=steps,
