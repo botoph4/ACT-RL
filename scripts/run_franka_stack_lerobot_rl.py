@@ -312,6 +312,7 @@ def main() -> None:
             use_env_state=progress_use_env_state,
             device=device,
             epochs=args.progress_epochs,
+            image_augment=image_augment_config,
         )
         print(f"progress head finished in {time.time() - started:.1f}s")
     else:

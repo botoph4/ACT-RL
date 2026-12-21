@@ -368,9 +368,13 @@ def load_stack_dataset(
     states = torch.cat(ep_states)
     env_states = torch.cat(ep_envs)
     images = torch.cat(ep_images)
+    # Drop the per-episode cache before allocating the second view's concatenated
+    # tensor; otherwise the loader briefly holds three full image copies.
+    ep_images.clear()
     third_person_images = (
         torch.cat(ep_third_person) if has_third_person else None
     )
+    ep_third_person.clear()
     progress = torch.cat(ep_progress)
     actions = torch.cat(ep_actions)
 
@@ -1005,6 +1009,7 @@ def train_progress_head(
     epochs: int = 20,
     batch_size: int = 128,
     learning_rate: float = 1e-3,
+    image_augment: ImageAugmentConfig | None = None,
 ) -> tuple[WristProgressHead, list[float]]:
     use_third_person = data.third_person_images is not None
     head = WristProgressHead(
@@ -1022,19 +1027,30 @@ def train_progress_head(
         count = 0
         for i in range(0, n, batch_size):
             ids = perm[i : i + batch_size]
-            raw_obs = {
-                OBS_STATE: data.states[ids].to(device),
-                OBS_ENV_STATE: data.env_states[ids].to(device),
-                IMAGE_KEY: data.images[ids].to(device).float() / 255.0,
-            }
+            images = data.images[ids].to(device).float() / 255.0
+            third_person_images = None
             if use_third_person:
                 assert data.third_person_images is not None
-                raw_obs[THIRD_PERSON_IMAGE_KEY] = (
+                third_person_images = (
                     data.third_person_images[ids]
                     .to(device)
                     .float()
                     / 255.0
                 )
+            if image_augment is not None:
+                images = augment_wrist_images(images, image_augment)
+                if third_person_images is not None:
+                    third_person_images = augment_wrist_images(
+                        third_person_images,
+                        image_augment,
+                    )
+            raw_obs = {
+                OBS_STATE: data.states[ids].to(device),
+                OBS_ENV_STATE: data.env_states[ids].to(device),
+                IMAGE_KEY: images,
+            }
+            if third_person_images is not None:
+                raw_obs[THIRD_PERSON_IMAGE_KEY] = third_person_images
             target = data.progress[ids].to(device)
             pred = head(raw_obs)
             mse = F.mse_loss(pred, target)

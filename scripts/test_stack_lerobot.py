@@ -355,6 +355,7 @@ def test_dual_view_progress_head_and_act(
         device="cpu",
         epochs=1,
         batch_size=4,
+        image_augment=ImageAugmentConfig().scaled(0.25),
     )
     assert len(history) == 1 and np.isfinite(history[0])
     sample_ids = torch.arange(2)
