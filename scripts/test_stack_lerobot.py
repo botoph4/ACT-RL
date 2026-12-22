@@ -696,7 +696,7 @@ def test_advantage_conditioning_and_recap_grpo(dataset_root: Path) -> None:
 
     data = load_stack_dataset(dataset_root, "local/actrl_unit_test", image_size=64)
     env = FrankaStackWristVectorEnv(
-        n_envs=1,
+        n_envs=2,
         config=StackConfig(randomize=True, randomize_yaw=True, include_yaw=True),
         seed=19,
         image_size=64,

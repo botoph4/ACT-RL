@@ -696,7 +696,7 @@ class StackRecapGRPOTrainer:
             # Cost-only groups contain no evidence that a candidate improved
             # progress or success; do not turn their relative jerk/time noise
             # into a policy gradient.
-            group_adv = group_adv * active_groups.to(group_adv.dtype)
+            group_adv = group_adv * active_groups[:, None].to(group_adv.dtype)
         active_fraction = active_groups.float().mean()
         active_task_ratio = (
             (task_var[active_groups] / (group_total_var[active_groups] + 1e-8))
