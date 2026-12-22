@@ -259,6 +259,7 @@ class StackRecapGRPOTrainer:
         condition_on_progress: bool = False,
         progress_head: nn.Module | None = None,
         use_predicted_progress: bool = False,
+        task_signal_gate: bool = True,
     ):
         if getattr(actor, "num_advantage_classes", 0) < 3:
             raise ValueError(
@@ -285,6 +286,7 @@ class StackRecapGRPOTrainer:
         self.condition_on_progress = bool(condition_on_progress)
         self.progress_head = progress_head
         self.use_predicted_progress = bool(use_predicted_progress)
+        self.task_signal_gate = bool(task_signal_gate)
         self.critic = StackCritic(
             input_dim=ROBOT_STATE_DIM + self.env_state_dim + 1,
             hidden=critic_hidden,
@@ -689,6 +691,20 @@ class StackRecapGRPOTrainer:
         task_signal_ratio = (
             task_var / (group_total_var + 1e-8)
         ).clamp(0.0, 1.0).mean()
+        active_groups = task_var > 1e-8
+        if self.task_signal_gate:
+            # Cost-only groups contain no evidence that a candidate improved
+            # progress or success; do not turn their relative jerk/time noise
+            # into a policy gradient.
+            group_adv = group_adv * active_groups.to(group_adv.dtype)
+        active_fraction = active_groups.float().mean()
+        active_task_ratio = (
+            (task_var[active_groups] / (group_total_var[active_groups] + 1e-8))
+            .clamp(0.0, 1.0)
+            .mean()
+            if bool(active_groups.any())
+            else torch.zeros((), device=task_var.device)
+        )
         obs = _flatten_obs(groups["obs"])
         actions = groups["actions"].reshape(-1, self.c, ACTION_DIM)
         old_logp = groups["logp"].reshape(-1)
@@ -781,6 +797,8 @@ class StackRecapGRPOTrainer:
                 .item()
             ),
             "grpo_group_task_signal_ratio": float(task_signal_ratio.item()),
+            "grpo_task_active_group_fraction": float(active_fraction.item()),
+            "grpo_active_task_signal_ratio": float(active_task_ratio.item()),
             "grpo_ratio_mean": float(np.mean(ratios)),
             "grpo_advantage_abs_mean": float(advantages.abs().mean().item()),
             "grpo_actor_std": float(self.actor._std().mean().item()),

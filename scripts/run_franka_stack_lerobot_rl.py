@@ -223,6 +223,12 @@ def parse_args() -> argparse.Namespace:
         help="freeze ACT trunk and only adapt the advantage embedding",
     )
     parser.add_argument(
+        "--grpo-task-signal-gate",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="only update actor on groups with progress/success reward variance",
+    )
+    parser.add_argument(
         "--actor-smoothness-weight",
         type=float,
         default=None,
@@ -504,6 +510,7 @@ def main() -> None:
                 condition_on_progress=args.condition_on_progress,
                 progress_head=progress_head,
                 use_predicted_progress=visual_progress_condition,
+                task_signal_gate=args.grpo_task_signal_gate,
                 seed=args.seed,
             )
             demo_replay_count = trainer.add_demonstrations(
@@ -697,6 +704,7 @@ def main() -> None:
             "init_std": args.init_std,
             "gripper_std": args.gripper_std,
             "freeze_actor_backbone": args.freeze_actor_backbone,
+            "grpo_task_signal_gate": args.grpo_task_signal_gate,
             "n_envs": args.n_envs,
             "horizon": args.horizon,
             "ppo_epochs": args.ppo_epochs,

@@ -747,6 +747,8 @@ def test_advantage_conditioning_and_recap_grpo(dataset_root: Path) -> None:
         "grpo_group_progress_reward_std",
         "grpo_group_cost_reward_std",
         "grpo_group_task_signal_ratio",
+        "grpo_task_active_group_fraction",
+        "grpo_active_task_signal_ratio",
     }
     assert required.issubset(stats)
     assert all(torch.isfinite(torch.tensor(value)) for value in stats.values())
