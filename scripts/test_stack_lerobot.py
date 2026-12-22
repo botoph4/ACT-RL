@@ -760,6 +760,48 @@ def test_advantage_conditioning_and_recap_grpo(dataset_root: Path) -> None:
     else:
         raise AssertionError("multi-chunk GRPO must fail explicitly")
 
+    episode_env = FrankaStackWristVectorEnv(
+        n_envs=2,
+        config=StackConfig(
+            randomize=True,
+            randomize_yaw=True,
+            include_yaw=True,
+            max_steps=24,
+        ),
+        seed=29,
+        image_size=64,
+    )
+    episode_trainer = StackRecapGRPOTrainer(
+        actor=actor,
+        env=episode_env,
+        ref_mean_fn=reference,
+        device="cpu",
+        chunk_steps=6,
+        horizon=1,
+        replay_capacity=64,
+        progress_head=WristProgressHead(
+            use_env_state=True,
+            env_state_dim=19,
+        ),
+        use_predicted_progress=True,
+        full_episode_groups=True,
+        seed=0,
+    )
+    try:
+        full_groups = episode_trainer.collect_episode_groups(group_size=2)
+        assert full_groups["actions"].ndim == 3
+        assert full_groups["row_advantages"].shape[0] == full_groups["actions"].shape[0]
+        full_stats = episode_trainer.grpo_update(
+            full_groups,
+            group_size=2,
+            epochs=1,
+            batch_size=8,
+        )
+        assert "grpo_full_episode_chunks" not in full_stats
+        assert all(torch.isfinite(torch.tensor(value)) for value in full_stats.values())
+    finally:
+        episode_env.close()
+
 
 def main() -> None:
     image, obs, actions = test_wrist_camera_is_deterministic()

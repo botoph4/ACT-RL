@@ -209,6 +209,32 @@ class StackChunkReplayBuffer:
                     }
                 )
 
+    def add_episode_batch(
+        self,
+        groups: dict[str, Any],
+        advantage_class: torch.Tensor,
+        *,
+        source_id: int = 3,
+    ) -> None:
+        """Store every chunk from flattened full-episode GRPO trajectories."""
+        labels = advantage_class.reshape(-1)
+        row_rewards = groups["row_reward"].reshape(-1)
+        row_done = groups["row_done"].reshape(-1)
+        for i in range(int(labels.shape[0])):
+            self.rows.append(
+                {
+                    "obs": {
+                        key: value[i].detach().cpu()
+                        for key, value in groups["obs"].items()
+                    },
+                    "actions": groups["actions"][i].detach().cpu(),
+                    "reward": row_rewards[i].detach().cpu(),
+                    "done": row_done[i].detach().cpu(),
+                    "advantage_class": labels[i].detach().cpu(),
+                    "source_id": torch.tensor(source_id, dtype=torch.long),
+                }
+            )
+
     def sample(
         self,
         batch_size: int,
@@ -260,6 +286,7 @@ class StackRecapGRPOTrainer:
         progress_head: nn.Module | None = None,
         use_predicted_progress: bool = False,
         task_signal_gate: bool = False,
+        full_episode_groups: bool = False,
     ):
         if getattr(actor, "num_advantage_classes", 0) < 3:
             raise ValueError(
@@ -287,6 +314,7 @@ class StackRecapGRPOTrainer:
         self.progress_head = progress_head
         self.use_predicted_progress = bool(use_predicted_progress)
         self.task_signal_gate = bool(task_signal_gate)
+        self.full_episode_groups = bool(full_episode_groups)
         self.critic = StackCritic(
             input_dim=ROBOT_STATE_DIM + self.env_state_dim + 1,
             hidden=critic_hidden,
@@ -673,6 +701,186 @@ class StackRecapGRPOTrainer:
             "done": torch.stack(all_done, dim=1),
         }
 
+    def collect_episode_groups(
+        self,
+        group_size: int = 4,
+    ) -> dict[str, Any]:
+        """Run complete candidate episodes and flatten all trajectory chunks."""
+        if group_size < 2:
+            raise ValueError("GRPO requires group_size >= 2")
+        self.env.reset_done()
+        snapshot = self.env.snapshot()
+        base_obs_np = self.env.observe_batch()
+        base_raw = _resolve_progress_obs(
+            _obs_numpy_to_raw(base_obs_np, self.device),
+            device=self.device,
+            progress_head=self.progress_head,
+            use_predicted_progress=self.use_predicted_progress,
+        )
+        max_remaining_steps = max(
+            1,
+            max(
+                int(env.cfg.max_steps) - int(self.env.t[i])
+                for i, env in enumerate(self.env.envs)
+            ),
+        )
+        max_chunks = (max_remaining_steps + self.c - 1) // self.c + 1
+
+        returns = np.zeros((self.env.n, group_size), dtype=np.float32)
+        progress_returns = np.zeros_like(returns)
+        success_returns = np.zeros_like(returns)
+        cost_returns = np.zeros_like(returns)
+        episode_success = np.zeros((self.env.n, group_size), dtype=bool)
+
+        obs_rows: dict[str, list[torch.Tensor]] = {}
+        action_rows: list[torch.Tensor] = []
+        logp_rows: list[torch.Tensor] = []
+        reward_rows: list[torch.Tensor] = []
+        done_rows: list[torch.Tensor] = []
+        env_indices: list[int] = []
+        candidate_indices: list[int] = []
+
+        try:
+            for candidate in range(group_size):
+                self.env.restore(snapshot)
+                obs_raw = base_raw
+                candidate_return = np.zeros(self.env.n, dtype=np.float32)
+                candidate_progress = np.zeros(self.env.n, dtype=np.float32)
+                candidate_success = np.zeros(self.env.n, dtype=np.float32)
+                candidate_cost = np.zeros(self.env.n, dtype=np.float32)
+                candidate_success_event = np.zeros(self.env.n, dtype=bool)
+
+                for _ in range(max_chunks):
+                    active = ~self.env.done
+                    if not bool(active.any()):
+                        break
+                    policy_batch = raw_obs_to_policy_batch(
+                        obs_raw,
+                        device=self.device,
+                        condition_on_progress=self.condition_on_progress,
+                    )
+                    with torch.no_grad():
+                        chunks, logp = self.actor.sample(
+                            policy_batch,
+                            self.c,
+                            advantage_class=self.actor.positive_advantage_class,
+                        )
+                    raw_actions = unscale_actions(chunks)
+                    chunk_rewards = np.zeros(self.env.n, dtype=np.float32)
+                    chunk_progress = np.zeros(self.env.n, dtype=np.float32)
+                    chunk_success_reward = np.zeros(
+                        self.env.n,
+                        dtype=np.float32,
+                    )
+                    chunk_cost = np.zeros(self.env.n, dtype=np.float32)
+                    chunk_done = np.zeros(self.env.n, dtype=bool)
+                    chunk_success = np.zeros(self.env.n, dtype=bool)
+                    for k in range(self.c):
+                        _, reward, done, info = self.env.step(
+                            raw_actions[:, k].cpu().numpy()
+                        )
+                        chunk_rewards += reward
+                        chunk_progress += info["reward_progress_component"]
+                        chunk_success_reward += info["reward_success_component"]
+                        chunk_cost += (
+                            info["reward_time_component"]
+                            + info["reward_jerk_component"]
+                            + info["reward_motion_component"]
+                        )
+                        chunk_done |= done
+                        chunk_success |= info["success"] > 0.5
+
+                    active_indices = np.flatnonzero(active)
+                    for env_index in active_indices.tolist():
+                        for key, value in obs_raw.items():
+                            obs_rows.setdefault(key, []).append(value[env_index])
+                        action_rows.append(chunks[env_index].detach())
+                        logp_rows.append(logp[env_index].detach())
+                        reward_rows.append(
+                            torch.tensor(
+                                chunk_rewards[env_index],
+                                device=self.device,
+                                dtype=torch.float32,
+                            )
+                        )
+                        done_rows.append(
+                            torch.tensor(
+                                chunk_done[env_index],
+                                device=self.device,
+                                dtype=torch.bool,
+                            )
+                        )
+                        env_indices.append(env_index)
+                        candidate_indices.append(candidate)
+
+                    candidate_return[active] += chunk_rewards[active]
+                    candidate_progress[active] += chunk_progress[active]
+                    candidate_success[active] += chunk_success_reward[active]
+                    candidate_cost[active] += chunk_cost[active]
+                    candidate_success_event[active] |= chunk_success[active]
+                    if bool(self.env.done.all()):
+                        break
+                    obs_raw = _resolve_progress_obs(
+                        _obs_numpy_to_raw(
+                            self.env.observe_batch(),
+                            self.device,
+                        ),
+                        device=self.device,
+                        progress_head=self.progress_head,
+                        use_predicted_progress=self.use_predicted_progress,
+                    )
+
+                returns[:, candidate] = candidate_return
+                progress_returns[:, candidate] = candidate_progress
+                success_returns[:, candidate] = candidate_success
+                cost_returns[:, candidate] = candidate_cost
+                episode_success[:, candidate] = candidate_success_event
+        finally:
+            self.env.restore(snapshot)
+
+        return_t = torch.from_numpy(returns).to(self.device)
+        group_adv = group_relative_advantages(return_t, group_size)
+        row_advantages = torch.stack(
+            [
+                group_adv[env_index, candidate_index]
+                for env_index, candidate_index in zip(
+                    env_indices,
+                    candidate_indices,
+                )
+            ]
+        )
+        return {
+            "obs": {
+                key: torch.stack(values)
+                for key, values in obs_rows.items()
+            },
+            "actions": torch.stack(action_rows),
+            "logp": torch.stack(logp_rows),
+            "row_reward": torch.stack(reward_rows),
+            "row_done": torch.stack(done_rows),
+            "row_advantages": row_advantages,
+            "row_env_index": torch.tensor(
+                env_indices,
+                device=self.device,
+                dtype=torch.long,
+            ),
+            "row_candidate_index": torch.tensor(
+                candidate_indices,
+                device=self.device,
+                dtype=torch.long,
+            ),
+            "reward": return_t,
+            "return": return_t,
+            "progress_reward": torch.from_numpy(progress_returns).to(
+                self.device
+            ),
+            "success_reward": torch.from_numpy(success_returns).to(
+                self.device
+            ),
+            "cost_reward": torch.from_numpy(cost_returns).to(self.device),
+            "success": torch.from_numpy(episode_success).to(self.device),
+        }
+
     def grpo_update(
         self,
         groups: dict[str, Any],
@@ -705,10 +913,19 @@ class StackRecapGRPOTrainer:
             if bool(active_groups.any())
             else torch.zeros((), device=task_var.device)
         )
-        obs = _flatten_obs(groups["obs"])
+        row_trajectory_mode = "row_advantages" in groups
+        obs = groups["obs"] if row_trajectory_mode else _flatten_obs(groups["obs"])
         actions = groups["actions"].reshape(-1, self.c, ACTION_DIM)
         old_logp = groups["logp"].reshape(-1)
-        advantages = group_adv.reshape(-1)
+        advantages = (
+            groups["row_advantages"].reshape(-1)
+            if row_trajectory_mode
+            else group_adv.reshape(-1)
+        )
+        if row_trajectory_mode and self.task_signal_gate:
+            advantages = advantages * active_groups[
+                groups["row_env_index"]
+            ].to(advantages.dtype)
         total = advantages.shape[0]
 
         losses: list[float] = []
@@ -862,13 +1079,21 @@ class StackRecapGRPOTrainer:
                 )
             )
         if use_grpo:
-            groups = self.collect_groups(
-                group_size=group_size,
-                rollout_chunks=group_rollout_chunks,
-            )
-            group_adv = group_relative_advantages(groups["reward"], group_size)
-            group_labels = classify_advantages(group_adv)
-            self.replay.add_group_batch(groups, group_labels, source_id=2)
+            if self.full_episode_groups:
+                groups = self.collect_episode_groups(group_size=group_size)
+                row_labels = classify_advantages(groups["row_advantages"])
+                self.replay.add_episode_batch(groups, row_labels, source_id=2)
+            else:
+                groups = self.collect_groups(
+                    group_size=group_size,
+                    rollout_chunks=group_rollout_chunks,
+                )
+                group_adv = group_relative_advantages(
+                    groups["reward"],
+                    group_size,
+                )
+                group_labels = classify_advantages(group_adv)
+                self.replay.add_group_batch(groups, group_labels, source_id=2)
             stats.update(
                 self.grpo_update(
                     groups,
@@ -877,6 +1102,10 @@ class StackRecapGRPOTrainer:
                     batch_size=recap_batch_size,
                 )
             )
+            if self.full_episode_groups:
+                stats["grpo_full_episode_chunks"] = float(
+                    groups["actions"].shape[0]
+                )
         stats["train_success_rate"] = float(self.env.success_rate)
         stats["episodes"] = float(self.env.episodes)
         return stats

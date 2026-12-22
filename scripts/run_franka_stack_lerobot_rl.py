@@ -229,6 +229,12 @@ def parse_args() -> argparse.Namespace:
         help="only update actor on groups with progress/success reward variance",
     )
     parser.add_argument(
+        "--grpo-full-episode-groups",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="run each GRPO candidate to episode completion and update all chunks",
+    )
+    parser.add_argument(
         "--actor-smoothness-weight",
         type=float,
         default=None,
@@ -511,6 +517,7 @@ def main() -> None:
                 progress_head=progress_head,
                 use_predicted_progress=visual_progress_condition,
                 task_signal_gate=args.grpo_task_signal_gate,
+                full_episode_groups=args.grpo_full_episode_groups,
                 seed=args.seed,
             )
             demo_replay_count = trainer.add_demonstrations(
@@ -705,6 +712,7 @@ def main() -> None:
             "gripper_std": args.gripper_std,
             "freeze_actor_backbone": args.freeze_actor_backbone,
             "grpo_task_signal_gate": args.grpo_task_signal_gate,
+            "grpo_full_episode_groups": args.grpo_full_episode_groups,
             "n_envs": args.n_envs,
             "horizon": args.horizon,
             "ppo_epochs": args.ppo_epochs,
