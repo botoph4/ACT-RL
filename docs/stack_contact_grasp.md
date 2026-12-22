@@ -499,6 +499,41 @@ Iteration 0。第 28 轮候选达到 75% 并把 command jerk 降至 0.0725，但
 selection score 仍未超过 baseline。说明单纯延长 GRPO 迭代没有解决 128×128
 强基线上的奖励噪声和优化方向问题。
 
+### GRPO 信用分配与稳定化修复
+
+针对离线分析发现的 5 个问题，训练栈做了以下修改：
+
+1. GRPO 强制 `group_rollout_chunks=1`。旧实现执行两段 chunk、累加两段 reward，
+   却只对第一段计算 log-prob；现在 reward 与被更新动作严格一致。
+2. 奖励改为折扣势函数 progress shaping，并将默认成本降为
+   `time=0.005 / jerk=0.02 / qacc=0.0002`，阶段 progress 权重 5、成功奖励 50；
+   同时逐项记录 time/jerk/motion/progress/success reward，用于验证组内方差来源。
+3. 正优势分支直接使用归一化 trust-region loss 到冻结 reference，而非只约束
+   neutral 分支；追加默认关闭的 `--grpo-task-signal-gate` 诊断开关。
+4. 默认 joint/gripper std 降至 0.001/0.005，并按夹爪开度状态化缩放：夹爪接近
+   闭合时 joint noise 降至 50%、gripper noise 降至 25%。
+5. Critic 的 progress 输入与 actor 统一为 ProgressHead 预测值，不再由 actor 看
+   预测值、Critic 看仿真真值。
+
+128×128 稳定版 GRPO 从 75% ACT 出发训练 24 轮，冻结 ACT 主干、只适配
+advantage embedding，max deviation 收紧到 joint 0.003、gripper 0.04，
+behavior weight 2、actor LR `1e-5`。训练 rollout 平均成功率提升到约 40.5%，
+最高 43.2%；选择器保留第 12 轮 actor：
+
+| 稳定版 GRPO | 成功率 | 平均步数 | command jerk | joint command jerk | progress MAE |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ACT baseline | 75.00% | 865.1 | 0.1043 | 0.01640 | 0.00819 |
+| 稳定版 GRPO clamped（Iteration 12） | **87.50%** | **818.0** | **0.0953** | **0.01519** | **0.00541** |
+| 稳定版 GRPO single-pass | 59.38% | 939.3 | 0.1122 | 0.01789 | 0.03987 |
+
+独立 task-signal gate 12 轮实验则因单-chunk 组几乎没有 progress/success 方差，
+`grpo_policy_loss` 约 `1e-4`，actor 几乎不更新，最终回退 baseline 75%。这说明
+严格门控能避免噪声更新，但需要后续把 GRPO 分组采样改为覆盖更多任务阶段，
+才能同时满足“有任务信号”和“有足够更新样本”。
+
+稳定版 checkpoint：
+`/home/xingchen/ACT-RL/results/franka/stack_contact_500_observable_bg_dual_128/act_grpo_stabilized_24/checkpoint.pt`。
+
 checkpoint 位于
 `/home/xingchen/ACT-RL/results/franka/stack_contact_500_observable_bg_dual_128/`。
 

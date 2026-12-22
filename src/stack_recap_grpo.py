@@ -259,7 +259,7 @@ class StackRecapGRPOTrainer:
         condition_on_progress: bool = False,
         progress_head: nn.Module | None = None,
         use_predicted_progress: bool = False,
-        task_signal_gate: bool = True,
+        task_signal_gate: bool = False,
     ):
         if getattr(actor, "num_advantage_classes", 0) < 3:
             raise ValueError(

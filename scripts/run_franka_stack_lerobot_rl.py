@@ -225,7 +225,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--grpo-task-signal-gate",
         action=argparse.BooleanOptionalAction,
-        default=True,
+        default=False,
         help="only update actor on groups with progress/success reward variance",
     )
     parser.add_argument(
