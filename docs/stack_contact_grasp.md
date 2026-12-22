@@ -534,6 +534,36 @@ behavior weight 2、actor LR `1e-5`。训练 rollout 平均成功率提升到约
 稳定版 checkpoint：
 `/home/xingchen/ACT-RL/results/franka/stack_contact_500_observable_bg_dual_128/act_grpo_stabilized_24/checkpoint.pt`。
 
+### 全 episode 分组 GRPO
+
+为彻底解决单-chunk 组缺少任务事件的问题，新增
+`--grpo-full-episode-groups`：每个组内候选从同一环境快照运行到成功或超时，
+用整局 return 做组内归一化，候选轨迹上的每个 chunk 都使用该回报参与更新。
+训练中还记录每轮完整轨迹 chunk 数、组内成功率、progress/success 方差占比
+以及 active group 比例。
+
+从 75% ACT 基线训练 12 轮，冻结主干、group size 4、状态噪声与平衡奖励保持
+稳定版配置。第 4 轮 actor 被选择：
+
+| 全 episode GRPO | 成功率 | 平均步数 | command jerk | joint command jerk | progress MAE |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ACT baseline | 75.00% | 865.1 | 0.1043 | 0.01640 | 0.00819 |
+| 全 episode GRPO clamped（Iteration 4） | **87.50%** | 820.8 | 0.1009 | 0.01517 | 0.02737 |
+| 全 episode GRPO single-pass | 56.25% | 953.0 | 0.1177 | 0.01834 | 0.04708 |
+
+诊断指标相较单-chunk 方案明显改善：
+
+- 平均每个组内候选成功率为 28.1%；
+- 平均每轮覆盖 713 个完整轨迹 chunk；
+- progress/success 任务信号方差占比平均 18.9%，最高 41.1%；
+- 任务信号活跃组比例平均 50%，活跃组内部任务信号占比平均 35.8%；
+- `grpo_policy_loss` 平均 0.103，actor 获得持续有效更新。
+
+全 episode 方案与稳定版 24 轮都达到 87.5%，证明长程信用分配和任务回报进入
+策略梯度。综合选择分数仍以稳定版 Iteration 12 略优（818 步、progress MAE
+0.0054）。全 episode 模式计算成本也更高，12 轮约 12 分钟 rollout，而单-chunk
+24 轮约 13 分钟。
+
 checkpoint 位于
 `/home/xingchen/ACT-RL/results/franka/stack_contact_500_observable_bg_dual_128/`。
 
