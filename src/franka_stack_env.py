@@ -112,6 +112,7 @@ class StackConfig:
     reward_qvel: float = 0.0
     reward_qacc: float = 0.0
     reward_progress: float = 1.0
+    reward_progress_gamma: float = 0.995
     success_bonus: float = 10.0
 
 
@@ -795,18 +796,31 @@ class FrankaStackEnv:
         joint_acc_norm = float(np.linalg.norm(dq - self._prev_dq) / max(dt * dt, 1e-9))
         self._prev_dq = dq
 
-        reward = (
-            -self.cfg.reward_time
-            - self.cfg.reward_jerk * cmd_jerk_norm
+        time_cost = -self.cfg.reward_time
+        jerk_cost = (
+            -self.cfg.reward_jerk * cmd_jerk_norm
             - self.cfg.reward_joint_jerk * joint_jerk_norm
-            - self.cfg.reward_qvel * joint_vel_norm
+        )
+        motion_cost = (
+            -self.cfg.reward_qvel * joint_vel_norm
             - self.cfg.reward_qacc * joint_acc_norm
-            + self.cfg.reward_progress * (progress - self._last_progress)
+        )
+        # Potential-based task shaping.  With gamma below one this is a
+        # discounted potential difference rather than an unnormalised bonus.
+        progress_reward = self.cfg.reward_progress * (
+            self.cfg.reward_progress_gamma * progress
+            - self._last_progress
+        )
+        success_reward = self.cfg.success_bonus if self.success() else 0.0
+        reward = (
+            time_cost
+            + jerk_cost
+            + motion_cost
+            + progress_reward
+            + success_reward
         )
         self._last_progress = progress
         done = self.success() or self.t >= self.cfg.max_steps
-        if self.success():
-            reward += self.cfg.success_bonus
         info = {
             "progress": progress,
             "jerk": cmd_jerk_norm,
@@ -824,6 +838,11 @@ class FrankaStackEnv:
             "grasp_event": grasp_event,
             "grasp_yaw_error_rad": grasp_yaw_error,
             "grasp_aligned": grasp_aligned,
+            "reward_time_component": float(time_cost),
+            "reward_jerk_component": float(jerk_cost),
+            "reward_motion_component": float(motion_cost),
+            "reward_progress_component": float(progress_reward),
+            "reward_success_component": float(success_reward),
         }
         self.last_info = info
         return self.observe(), reward, done, info
@@ -914,6 +933,12 @@ class FrankaStackVectorEnv:
         qvel = np.zeros(self.n, dtype=np.float32)
         qacc = np.zeros(self.n, dtype=np.float32)
         progress = np.zeros(self.n, dtype=np.float32)
+        time_reward = np.zeros(self.n, dtype=np.float32)
+        jerk_reward = np.zeros(self.n, dtype=np.float32)
+        motion_reward = np.zeros(self.n, dtype=np.float32)
+        progress_reward = np.zeros(self.n, dtype=np.float32)
+        success_reward = np.zeros(self.n, dtype=np.float32)
+        success = np.zeros(self.n, dtype=np.float32)
         for i, env in enumerate(self.envs):
             if self.done[i]:
                 obs[i] = env.observe()
@@ -931,6 +956,12 @@ class FrankaStackVectorEnv:
             qvel[i] = info["qvel_norm"]
             qacc[i] = info["qacc_norm"]
             progress[i] = info["progress"]
+            time_reward[i] = info["reward_time_component"]
+            jerk_reward[i] = info["reward_jerk_component"]
+            motion_reward[i] = info["reward_motion_component"]
+            progress_reward[i] = info["reward_progress_component"]
+            success_reward[i] = info["reward_success_component"]
+            success[i] = float(info["success"])
             self.t[i] += 1
             if done:
                 self.done[i] = True
@@ -950,5 +981,11 @@ class FrankaStackVectorEnv:
                 "qvel_norm": qvel,
                 "qacc_norm": qacc,
                 "progress": progress,
+                "success": success,
+                "reward_time_component": time_reward,
+                "reward_jerk_component": jerk_reward,
+                "reward_motion_component": motion_reward,
+                "reward_progress_component": progress_reward,
+                "reward_success_component": success_reward,
             },
         )

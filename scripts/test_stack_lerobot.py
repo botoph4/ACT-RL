@@ -47,6 +47,7 @@ from src.lerobot_stack_act import (
     THIRD_PERSON_IMAGE_KEY,
     LeRobotWristChunkActor,
     StackProgressHead,
+    WristProgressHead,
     _make_bc_batch,
     build_stack_act_config,
     load_stack_dataset,
@@ -287,6 +288,21 @@ def test_observable_environment_state() -> None:
     assert np.allclose(env_state[:3], env.gripper_pos())
     assert np.allclose(env_state[3:6], [*env.cfg.stack_xy, 0.06])
     assert env_state[6] == 0.0
+    action = np.zeros(8, dtype=np.float32)
+    action[7] = 0.04
+    _, reward, _, info = env.step(action)
+    component_keys = (
+        "reward_time_component",
+        "reward_jerk_component",
+        "reward_motion_component",
+        "reward_progress_component",
+        "reward_success_component",
+    )
+    assert all(key in info for key in component_keys)
+    assert np.isclose(
+        reward,
+        sum(float(info[key]) for key in component_keys),
+    )
 
 
 def test_dual_view_progress_head_and_act(
@@ -473,6 +489,22 @@ def test_act_rl_actor_smoke() -> None:
         actual = actor.mean(batch)
     assert actual.shape == (2, 8, 8)
     assert torch.allclose(actual, expected, atol=1e-6)
+    assert float(actor.trust_region_loss(actual, expected)) == 0.0
+    base_std = actor._std().detach().view(1, 1, 8)
+    closed_std = actor._std_for_batch(
+        {OBS_STATE: torch.zeros(2, 8)},
+        torch.zeros(2, 8, 8),
+    )
+    open_state = torch.zeros(2, 8)
+    open_state[:, 7] = 0.04
+    open_std = actor._std_for_batch(
+        {OBS_STATE: open_state},
+        torch.zeros(2, 8, 8),
+    )
+    assert float(closed_std.detach()[0, 0, 0]) < float(base_std[0, 0, 0])
+    assert float(closed_std.detach()[0, 0, 7]) < float(
+        open_std.detach()[0, 0, 7]
+    )
 
     target = torch.zeros(2, 6, 8)
     loss = torch.nn.functional.mse_loss(actor.mean(batch)[:, :6], target)
@@ -681,6 +713,11 @@ def test_advantage_conditioning_and_recap_grpo(dataset_root: Path) -> None:
         behavior_loss_weight=0.2,
         smoothness_loss_weight=1.0,
         replay_capacity=64,
+        progress_head=WristProgressHead(
+            use_env_state=True,
+            env_state_dim=19,
+        ),
+        use_predicted_progress=True,
         seed=0,
     )
     try:
@@ -705,10 +742,21 @@ def test_advantage_conditioning_and_recap_grpo(dataset_root: Path) -> None:
         "grpo_clipped_fraction",
         "recap_smoothness_loss",
         "grpo_smoothness_loss",
+        "grpo_group_reward_std",
+        "grpo_group_success_rate",
+        "grpo_group_progress_reward_std",
+        "grpo_group_cost_reward_std",
+        "grpo_group_task_signal_ratio",
     }
     assert required.issubset(stats)
     assert all(torch.isfinite(torch.tensor(value)) for value in stats.values())
     assert len(trainer.replay) >= demo_count
+    try:
+        trainer.collect_groups(group_size=2, rollout_chunks=2)
+    except NotImplementedError as exc:
+        assert "one action chunk" in str(exc)
+    else:
+        raise AssertionError("multi-chunk GRPO must fail explicitly")
 
 
 def main() -> None:

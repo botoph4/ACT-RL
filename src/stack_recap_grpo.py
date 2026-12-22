@@ -70,22 +70,19 @@ def _obs_numpy_to_raw(
 def _vector_obs(
     env: FrankaStackWristVectorEnv,
     device: str | torch.device,
+    *,
+    progress_head: nn.Module | None = None,
+    use_predicted_progress: bool = False,
 ) -> dict[str, torch.Tensor]:
-    """Read only vector critic/state observations (no wrist rendering)."""
-    obs = env.observe()
-    return {
-        OBS_STATE: torch.from_numpy(
-            obs[:, :ROBOT_STATE_DIM].astype(np.float32, copy=True)
-        ).to(device),
-        OBS_ENV_STATE: torch.from_numpy(
-            obs[:, ROBOT_STATE_DIM:].astype(np.float32, copy=True)
-        ).to(device),
-        PROGRESS_KEY: torch.tensor(
-            [[env.envs[i].progress()] for i in range(env.n)],
-            dtype=torch.float32,
-            device=device,
-        ),
-    }
+    """Read critic inputs, using the same progress source as the actor."""
+    raw_obs = _obs_numpy_to_raw(env.observe_batch(), device)
+    raw_obs = _resolve_progress_obs(
+        raw_obs,
+        device=device,
+        progress_head=progress_head,
+        use_predicted_progress=use_predicted_progress,
+    )
+    return {key: raw_obs[key] for key in CRITIC_KEYS}
 
 
 def _stack_obs(obs_list: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
@@ -99,14 +96,14 @@ def _flatten_obs(obs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     return {key: value.reshape(count, *value.shape[2:]) for key, value in obs.items()}
 
 
-def _conditioned_policy_batch(
+def _resolve_progress_obs(
     raw_obs: dict[str, torch.Tensor],
     *,
     device: str | torch.device,
-    condition_on_progress: bool,
     progress_head: nn.Module | None,
     use_predicted_progress: bool,
 ) -> dict[str, torch.Tensor]:
+    resolved = dict(raw_obs)
     if use_predicted_progress:
         if progress_head is None:
             raise ValueError(
@@ -117,8 +114,24 @@ def _conditioned_policy_batch(
         }
         with torch.no_grad():
             predicted = progress_head(head_obs).reshape(-1, 1)
-        raw_obs = dict(raw_obs)
-        raw_obs[PROGRESS_KEY] = predicted.to(device)
+        resolved[PROGRESS_KEY] = predicted.to(device)
+    return resolved
+
+
+def _conditioned_policy_batch(
+    raw_obs: dict[str, torch.Tensor],
+    *,
+    device: str | torch.device,
+    condition_on_progress: bool,
+    progress_head: nn.Module | None,
+    use_predicted_progress: bool,
+) -> dict[str, torch.Tensor]:
+    raw_obs = _resolve_progress_obs(
+        raw_obs,
+        device=device,
+        progress_head=progress_head,
+        use_predicted_progress=use_predicted_progress,
+    )
     return raw_obs_to_policy_batch(
         raw_obs,
         device=device,
@@ -340,6 +353,7 @@ class StackRecapGRPOTrainer:
     def collect(self) -> dict[str, Any]:
         """Collect ordinary chunk rollouts for critic learning and RECAP."""
         self.env.reset_done()
+        obs_raw = _obs_numpy_to_raw(self.env.observe_batch(), self.device)
         obs_list: list[dict[str, torch.Tensor]] = []
         next_obs_list: list[dict[str, torch.Tensor]] = []
         action_list: list[torch.Tensor] = []
@@ -348,13 +362,16 @@ class StackRecapGRPOTrainer:
         done_list: list[torch.Tensor] = []
 
         for _ in range(self.horizon):
-            obs_raw = _obs_numpy_to_raw(self.env.observe_batch(), self.device)
-            policy_batch = _conditioned_policy_batch(
+            policy_obs = _resolve_progress_obs(
                 obs_raw,
                 device=self.device,
-                condition_on_progress=self.condition_on_progress,
                 progress_head=self.progress_head,
                 use_predicted_progress=self.use_predicted_progress,
+            )
+            policy_batch = raw_obs_to_policy_batch(
+                policy_obs,
+                device=self.device,
+                condition_on_progress=self.condition_on_progress,
             )
             with torch.no_grad():
                 chunks, logp = self.actor.sample(
@@ -371,14 +388,24 @@ class StackRecapGRPOTrainer:
                 if k == self.c - 1:
                     final_done = done
 
-            next_vec = _vector_obs(self.env, self.device)
-            obs_list.append(obs_raw)
+            self.env.reset_done()
+            obs_raw = _obs_numpy_to_raw(
+                self.env.observe_batch(),
+                self.device,
+            )
+            next_policy_obs = _resolve_progress_obs(
+                obs_raw,
+                device=self.device,
+                progress_head=self.progress_head,
+                use_predicted_progress=self.use_predicted_progress,
+            )
+            next_vec = {key: next_policy_obs[key] for key in CRITIC_KEYS}
+            obs_list.append(policy_obs)
             next_obs_list.append(next_vec)
             action_list.append(chunks.detach())
             logp_list.append(logp.detach())
             reward_list.append(torch.from_numpy(chunk_reward).to(self.device))
             done_list.append(torch.from_numpy(final_done).to(self.device))
-            self.env.reset_done()
 
         return {
             "obs": _stack_obs(obs_list),
@@ -491,11 +518,10 @@ class StackRecapGRPOTrainer:
 
             with torch.no_grad():
                 reference = self.ref_mean_fn(policy_batch)[:, : self.c]
-            neutral = self.actor.mean(
-                policy_batch,
-                advantage_class=self.actor.neutral_advantage_class,
-            )[:, : self.c]
-            behavior_loss = F.mse_loss(neutral, reference)
+            behavior_loss = self.actor.trust_region_loss(
+                predicted,
+                reference,
+            )
             smoothness = chunk_smoothness_loss(predicted)
             loss = (
                 action_loss
@@ -528,72 +554,93 @@ class StackRecapGRPOTrainer:
     def collect_groups(
         self,
         group_size: int = 4,
-        rollout_chunks: int = 2,
+        rollout_chunks: int = 1,
     ) -> dict[str, Any]:
         """Sample candidates from identical frozen environment snapshots."""
         if group_size < 2:
             raise ValueError("GRPO requires group_size >= 2")
-        if rollout_chunks < 1:
-            raise ValueError("rollout_chunks must be >= 1")
+        if rollout_chunks != 1:
+            raise NotImplementedError(
+                "GRPO credit assignment currently supports exactly one action "
+                "chunk per group; rollout_chunks > 1 previously assigned "
+                "multi-chunk rewards only to the first chunk log-prob."
+            )
 
         self.env.reset_done()
         snapshot = self.env.snapshot()
         base_obs_np = self.env.observe_batch()
-        base_raw = _obs_numpy_to_raw(base_obs_np, self.device)
+        base_raw = _resolve_progress_obs(
+            _obs_numpy_to_raw(base_obs_np, self.device),
+            device=self.device,
+            progress_head=self.progress_head,
+            use_predicted_progress=self.use_predicted_progress,
+        )
+        policy_batch = raw_obs_to_policy_batch(
+            base_raw,
+            device=self.device,
+            condition_on_progress=self.condition_on_progress,
+        )
 
         all_actions: list[torch.Tensor] = []
         all_logp: list[torch.Tensor] = []
         all_reward: list[torch.Tensor] = []
+        all_progress_reward: list[torch.Tensor] = []
+        all_success_reward: list[torch.Tensor] = []
+        all_cost_reward: list[torch.Tensor] = []
+        all_success: list[torch.Tensor] = []
         all_next_vec: list[dict[str, torch.Tensor]] = []
         all_done: list[torch.Tensor] = []
         try:
             for _ in range(group_size):
                 self.env.restore(snapshot)
-                obs_raw = base_raw
                 reward_sum = np.zeros(self.env.n, dtype=np.float32)
+                progress_reward_sum = np.zeros(self.env.n, dtype=np.float32)
+                success_reward_sum = np.zeros(self.env.n, dtype=np.float32)
+                cost_reward_sum = np.zeros(self.env.n, dtype=np.float32)
+                success_any = np.zeros(self.env.n, dtype=bool)
                 done_any = np.zeros(self.env.n, dtype=bool)
-                first_actions: torch.Tensor | None = None
-                first_logp: torch.Tensor | None = None
-                final_vec: dict[str, torch.Tensor] | None = None
-
-                for stage in range(rollout_chunks):
-                    policy_batch = _conditioned_policy_batch(
-                        obs_raw,
-                        device=self.device,
-                        condition_on_progress=self.condition_on_progress,
-                        progress_head=self.progress_head,
-                        use_predicted_progress=self.use_predicted_progress,
+                with torch.no_grad():
+                    chunks, logp = self.actor.sample(
+                        policy_batch,
+                        self.c,
+                        advantage_class=self.actor.positive_advantage_class,
                     )
-                    with torch.no_grad():
-                        chunks, logp = self.actor.sample(
-                            policy_batch,
-                            self.c,
-                            advantage_class=self.actor.positive_advantage_class,
-                        )
-                    if stage == 0:
-                        first_actions = chunks.detach()
-                        first_logp = logp.detach()
-                    raw_actions = unscale_actions(chunks)
-                    for k in range(self.c):
-                        _, reward, done, _ = self.env.step(
-                            raw_actions[:, k].cpu().numpy()
-                        )
-                        reward_sum += reward
-                        done_any |= done
-
-                    if stage + 1 < rollout_chunks:
-                        obs_raw = _obs_numpy_to_raw(
-                            self.env.observe_batch(),
-                            self.device,
-                        )
-                    else:
-                        final_vec = _vector_obs(self.env, self.device)
-
-                assert first_actions is not None and first_logp is not None
-                assert final_vec is not None
-                all_actions.append(first_actions)
-                all_logp.append(first_logp)
+                raw_actions = unscale_actions(chunks)
+                for k in range(self.c):
+                    _, reward, done, info = self.env.step(
+                        raw_actions[:, k].cpu().numpy()
+                    )
+                    reward_sum += reward
+                    progress_reward_sum += info["reward_progress_component"]
+                    success_reward_sum += info["reward_success_component"]
+                    cost_reward_sum += (
+                        info["reward_time_component"]
+                        + info["reward_jerk_component"]
+                        + info["reward_motion_component"]
+                    )
+                    success_any |= info["success"] > 0.5
+                    done_any |= done
+                final_vec = _vector_obs(
+                    self.env,
+                    self.device,
+                    progress_head=self.progress_head,
+                    use_predicted_progress=self.use_predicted_progress,
+                )
+                all_actions.append(chunks.detach())
+                all_logp.append(logp.detach())
                 all_reward.append(torch.from_numpy(reward_sum).to(self.device))
+                all_progress_reward.append(
+                    torch.from_numpy(progress_reward_sum).to(self.device)
+                )
+                all_success_reward.append(
+                    torch.from_numpy(success_reward_sum).to(self.device)
+                )
+                all_cost_reward.append(
+                    torch.from_numpy(cost_reward_sum).to(self.device)
+                )
+                all_success.append(
+                    torch.from_numpy(success_any).to(self.device)
+                )
                 all_next_vec.append(final_vec)
                 all_done.append(torch.from_numpy(done_any).to(self.device))
         finally:
@@ -616,6 +663,10 @@ class StackRecapGRPOTrainer:
             "actions": torch.stack(all_actions, dim=1),
             "logp": torch.stack(all_logp, dim=1),
             "reward": torch.stack(all_reward, dim=1),
+            "progress_reward": torch.stack(all_progress_reward, dim=1),
+            "success_reward": torch.stack(all_success_reward, dim=1),
+            "cost_reward": torch.stack(all_cost_reward, dim=1),
+            "success": torch.stack(all_success, dim=1),
             "next_obs": next_obs,
             "done": torch.stack(all_done, dim=1),
         }
@@ -629,6 +680,15 @@ class StackRecapGRPOTrainer:
         batch_size: int = 64,
     ) -> dict[str, float]:
         group_adv = group_relative_advantages(groups["reward"], group_size)
+        group_rewards = groups["reward"].float()
+        group_total_var = group_rewards.var(dim=1, unbiased=False)
+        task_var = (
+            groups["progress_reward"].float().var(dim=1, unbiased=False)
+            + groups["success_reward"].float().var(dim=1, unbiased=False)
+        )
+        task_signal_ratio = (
+            task_var / (group_total_var + 1e-8)
+        ).clamp(0.0, 1.0).mean()
         obs = _flatten_obs(groups["obs"])
         actions = groups["actions"].reshape(-1, self.c, ACTION_DIM)
         old_logp = groups["logp"].reshape(-1)
@@ -669,15 +729,14 @@ class StackRecapGRPOTrainer:
                 )
                 with torch.no_grad():
                     reference = self.ref_mean_fn(policy_batch)[:, : self.c]
-                neutral = self.actor.mean(
-                    policy_batch,
-                    advantage_class=self.actor.neutral_advantage_class,
-                )[:, : self.c]
-                behavior_loss = F.mse_loss(neutral, reference)
                 conditioned_mean = self.actor.mean(
                     policy_batch,
                     advantage_class=self.actor.positive_advantage_class,
                 )[:, : self.c]
+                behavior_loss = self.actor.trust_region_loss(
+                    conditioned_mean,
+                    reference,
+                )
                 smoothness = chunk_smoothness_loss(conditioned_mean)
                 loss = (
                     policy_loss
@@ -704,8 +763,24 @@ class StackRecapGRPOTrainer:
             "grpo_clipped_fraction": float(np.mean(clipped_fractions)),
             "grpo_behavior_loss": float(np.mean(behavior_losses)),
             "grpo_group_reward_std": float(
-                groups["reward"].std(dim=1, unbiased=False).mean().item()
+                group_rewards.std(dim=1, unbiased=False).mean().item()
             ),
+            "grpo_group_success_rate": float(
+                groups["success"].float().mean().item()
+            ),
+            "grpo_group_progress_reward_std": float(
+                groups["progress_reward"].float()
+                .std(dim=1, unbiased=False)
+                .mean()
+                .item()
+            ),
+            "grpo_group_cost_reward_std": float(
+                groups["cost_reward"].float()
+                .std(dim=1, unbiased=False)
+                .mean()
+                .item()
+            ),
+            "grpo_group_task_signal_ratio": float(task_signal_ratio.item()),
             "grpo_ratio_mean": float(np.mean(ratios)),
             "grpo_advantage_abs_mean": float(advantages.abs().mean().item()),
             "grpo_actor_std": float(self.actor._std().mean().item()),
@@ -722,7 +797,7 @@ class StackRecapGRPOTrainer:
         recap_batch_size: int = 64,
         grpo_epochs: int = 2,
         group_size: int = 4,
-        group_rollout_chunks: int = 2,
+        group_rollout_chunks: int = 1,
         positive_weight: float = 1.0,
         use_recap: bool = True,
         use_grpo: bool = True,

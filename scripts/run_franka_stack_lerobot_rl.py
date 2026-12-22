@@ -197,7 +197,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--recap-batch", type=int, default=64)
     parser.add_argument("--grpo-epochs", type=int, default=2)
     parser.add_argument("--group-size", type=int, default=4)
-    parser.add_argument("--group-rollout-chunks", type=int, default=2)
+    parser.add_argument(
+        "--group-rollout-chunks",
+        type=int,
+        default=1,
+        help="must be 1 so GRPO rewards match the updated action chunk",
+    )
     parser.add_argument("--positive-weight", type=float, default=1.0)
     parser.add_argument("--replay-capacity", type=int, default=16_000)
     parser.add_argument("--demo-replay-limit", type=int, default=None)
@@ -205,12 +210,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--use-grpo", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--actor-lr", type=float, default=5e-6)
     parser.add_argument("--critic-lr", type=float, default=1e-3)
-    parser.add_argument("--init-std", type=float, default=0.003)
-    parser.add_argument("--gripper-std", type=float, default=0.02)
+    parser.add_argument("--init-std", type=float, default=0.001)
+    parser.add_argument("--gripper-std", type=float, default=0.005)
     parser.add_argument("--max-deviation", type=float, default=0.006)
     parser.add_argument("--gripper-max-deviation", type=float, default=0.08)
     parser.add_argument("--behavior-penalty", type=float, default=0.2)
-    parser.add_argument("--behavior-weight", type=float, default=0.2)
+    parser.add_argument("--behavior-weight", type=float, default=1.0)
+    parser.add_argument(
+        "--freeze-actor-backbone",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="freeze ACT trunk and only adapt the advantage embedding",
+    )
     parser.add_argument(
         "--actor-smoothness-weight",
         type=float,
@@ -218,13 +229,13 @@ def parse_args() -> argparse.Namespace:
         help="within-chunk joint acceleration penalty (default 0.5 for contact)",
     )
 
-    parser.add_argument("--reward-time", type=float, default=0.05)
-    parser.add_argument("--reward-jerk", type=float, default=0.05)
+    parser.add_argument("--reward-time", type=float, default=0.005)
+    parser.add_argument("--reward-jerk", type=float, default=0.02)
     parser.add_argument("--reward-joint-jerk", type=float, default=0.0)
     parser.add_argument("--reward-qvel", type=float, default=0.0)
-    parser.add_argument("--reward-qacc", type=float, default=3e-4)
-    parser.add_argument("--reward-progress", type=float, default=2.0)
-    parser.add_argument("--success-bonus", type=float, default=10.0)
+    parser.add_argument("--reward-qacc", type=float, default=2e-4)
+    parser.add_argument("--reward-progress", type=float, default=5.0)
+    parser.add_argument("--success-bonus", type=float, default=50.0)
 
     parser.add_argument("--randomize", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument(
@@ -452,6 +463,16 @@ def main() -> None:
             else:
                 print(f"continued RL actor from {args.init_actor_checkpoint}")
 
+        if args.freeze_actor_backbone:
+            if not is_recap:
+                raise ValueError(
+                    "--freeze-actor-backbone requires advantage conditioning"
+                )
+            actor.set_trainable_scope(freeze_backbone=True)
+            print(
+                "froze ACT backbone; only advantage embedding remains trainable"
+            )
+
         def actor_eval_mean(policy_batch):
             if is_recap:
                 return actor.mean(
@@ -675,6 +696,7 @@ def main() -> None:
             "gripper_max_deviation": args.gripper_max_deviation,
             "init_std": args.init_std,
             "gripper_std": args.gripper_std,
+            "freeze_actor_backbone": args.freeze_actor_backbone,
             "n_envs": args.n_envs,
             "horizon": args.horizon,
             "ppo_epochs": args.ppo_epochs,

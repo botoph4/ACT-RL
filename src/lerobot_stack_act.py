@@ -888,6 +888,49 @@ class LeRobotWristChunkActor(nn.Module):
     def _std(self) -> torch.Tensor:
         return self.log_std.exp().clamp(min=1e-4, max=1.0)
 
+    def _std_for_batch(
+        self,
+        policy_batch: dict[str, torch.Tensor],
+        mean: torch.Tensor,
+    ) -> torch.Tensor:
+        """State-dependent exploration scale used by sampling and log-prob."""
+        std = self._std().to(device=mean.device, dtype=mean.dtype)
+        std = std.view(1, 1, ACTION_DIM).expand_as(mean).clone()
+        state = policy_batch.get(OBS_STATE)
+        if state is not None and state.shape[-1] >= ROBOT_STATE_DIM:
+            # Near grasp/release the finger aperture is close to zero.  Lower
+            # joint and gripper noise there to protect contact formation.
+            finger = state[:, ROBOT_STATE_DIM - 1].clamp(0.0, 0.04) / 0.04
+            joint_scale = (0.5 + 0.5 * finger).view(-1, 1, 1)
+            gripper_scale = (0.25 + 0.75 * finger).view(-1, 1, 1)
+            std[:, :, :7] = std[:, :, :7] * joint_scale
+            std[:, :, 7:] = std[:, :, 7:] * gripper_scale
+        return std
+
+    def trust_region_loss(
+        self,
+        actions: torch.Tensor,
+        reference: torch.Tensor,
+    ) -> torch.Tensor:
+        """Normalized squared deviation relative to the hard BC clamp."""
+        tolerance = self.max_deviation.to(
+            device=actions.device,
+            dtype=actions.dtype,
+        ).view(1, 1, ACTION_DIM)
+        return ((actions - reference) / tolerance).pow(2).mean()
+
+    def set_trainable_scope(self, *, freeze_backbone: bool) -> None:
+        """Optionally freeze the ACT trunk for conservative RL adaptation."""
+        if not freeze_backbone:
+            return
+        if self.advantage_embedding is None:
+            raise ValueError(
+                "freeze_backbone requires an advantage-conditioned actor"
+            )
+        for parameter in self.model.parameters():
+            parameter.requires_grad_(False)
+        self.log_std.requires_grad_(False)
+
     def sample(
         self,
         policy_batch: dict[str, torch.Tensor],
@@ -902,7 +945,7 @@ class LeRobotWristChunkActor(nn.Module):
             prefix_len=prefix_len,
             advantage_class=advantage_class,
         )[:, :c]
-        dist = Normal(mean, self._std())
+        dist = Normal(mean, self._std_for_batch(policy_batch, mean))
         sample = dist.rsample()
         logp = dist.log_prob(sample).sum(dim=(-1, -2))
         return sample, logp
@@ -923,7 +966,10 @@ class LeRobotWristChunkActor(nn.Module):
         )[
             :, : actions.shape[1]
         ]
-        return Normal(mean, self._std()).log_prob(actions).sum(dim=(-1, -2))
+        return Normal(
+            mean,
+            self._std_for_batch(policy_batch, mean),
+        ).log_prob(actions).sum(dim=(-1, -2))
 
 
 class WristProgressHead(nn.Module):
