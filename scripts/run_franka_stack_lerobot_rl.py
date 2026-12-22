@@ -518,6 +518,7 @@ def main() -> None:
                 use_predicted_progress=visual_progress_condition,
                 task_signal_gate=args.grpo_task_signal_gate,
                 full_episode_groups=args.grpo_full_episode_groups,
+                image_augment=image_augment_config,
                 seed=args.seed,
             )
             demo_replay_count = trainer.add_demonstrations(

@@ -41,6 +41,7 @@ from .recap_grpo import (
     group_relative_advantages,
     grpo_surrogate_loss,
 )
+from .stack_image_augment import ImageAugmentConfig, augment_wrist_images
 from .stack_rl import (
     FrankaStackWristVectorEnv,
     StackCritic,
@@ -49,6 +50,25 @@ from .stack_rl import (
 
 
 CRITIC_KEYS = (OBS_STATE, OBS_ENV_STATE, PROGRESS_KEY)
+
+
+def _augment_raw_obs(
+    raw_obs: dict[str, torch.Tensor],
+    image_augment: ImageAugmentConfig | None,
+) -> dict[str, torch.Tensor]:
+    if image_augment is None:
+        return raw_obs
+    augmented = dict(raw_obs)
+    for key in (IMAGE_KEY, THIRD_PERSON_IMAGE_KEY):
+        if key not in augmented or augmented[key] is None:
+            continue
+        images = augmented[key]
+        if images.dtype == torch.uint8:
+            images = images.float() / 255.0
+        else:
+            images = images.float()
+        augmented[key] = augment_wrist_images(images, image_augment)
+    return augmented
 
 
 def _obs_numpy_to_raw(
@@ -73,9 +93,11 @@ def _vector_obs(
     *,
     progress_head: nn.Module | None = None,
     use_predicted_progress: bool = False,
+    image_augment: ImageAugmentConfig | None = None,
 ) -> dict[str, torch.Tensor]:
     """Read critic inputs, using the same progress source as the actor."""
     raw_obs = _obs_numpy_to_raw(env.observe_batch(), device)
+    raw_obs = _augment_raw_obs(raw_obs, image_augment)
     raw_obs = _resolve_progress_obs(
         raw_obs,
         device=device,
@@ -287,6 +309,7 @@ class StackRecapGRPOTrainer:
         use_predicted_progress: bool = False,
         task_signal_gate: bool = False,
         full_episode_groups: bool = False,
+        image_augment: ImageAugmentConfig | None = None,
     ):
         if getattr(actor, "num_advantage_classes", 0) < 3:
             raise ValueError(
@@ -315,6 +338,7 @@ class StackRecapGRPOTrainer:
         self.use_predicted_progress = bool(use_predicted_progress)
         self.task_signal_gate = bool(task_signal_gate)
         self.full_episode_groups = bool(full_episode_groups)
+        self.image_augment = image_augment
         self.critic = StackCritic(
             input_dim=ROBOT_STATE_DIM + self.env_state_dim + 1,
             hidden=critic_hidden,
@@ -383,7 +407,10 @@ class StackRecapGRPOTrainer:
     def collect(self) -> dict[str, Any]:
         """Collect ordinary chunk rollouts for critic learning and RECAP."""
         self.env.reset_done()
-        obs_raw = _obs_numpy_to_raw(self.env.observe_batch(), self.device)
+        obs_raw = _augment_raw_obs(
+            _obs_numpy_to_raw(self.env.observe_batch(), self.device),
+            self.image_augment,
+        )
         obs_list: list[dict[str, torch.Tensor]] = []
         next_obs_list: list[dict[str, torch.Tensor]] = []
         action_list: list[torch.Tensor] = []
@@ -419,9 +446,12 @@ class StackRecapGRPOTrainer:
                     final_done = done
 
             self.env.reset_done()
-            obs_raw = _obs_numpy_to_raw(
-                self.env.observe_batch(),
-                self.device,
+            obs_raw = _augment_raw_obs(
+                _obs_numpy_to_raw(
+                    self.env.observe_batch(),
+                    self.device,
+                ),
+                self.image_augment,
             )
             next_policy_obs = _resolve_progress_obs(
                 obs_raw,
@@ -524,8 +554,12 @@ class StackRecapGRPOTrainer:
         smoothness_losses: list[float] = []
         for _ in range(epochs):
             batch = self.replay.sample(batch_size, self.rng)
-            policy_batch = _conditioned_policy_batch(
+            replay_obs = _augment_raw_obs(
                 batch["obs"],
+                self.image_augment,
+            )
+            policy_batch = _conditioned_policy_batch(
+                replay_obs,
                 device=self.device,
                 condition_on_progress=self.condition_on_progress,
                 progress_head=self.progress_head,
@@ -599,8 +633,12 @@ class StackRecapGRPOTrainer:
         self.env.reset_done()
         snapshot = self.env.snapshot()
         base_obs_np = self.env.observe_batch()
-        base_raw = _resolve_progress_obs(
+        base_obs_raw = _augment_raw_obs(
             _obs_numpy_to_raw(base_obs_np, self.device),
+            self.image_augment,
+        )
+        base_raw = _resolve_progress_obs(
+            base_obs_raw,
             device=self.device,
             progress_head=self.progress_head,
             use_predicted_progress=self.use_predicted_progress,
@@ -655,6 +693,7 @@ class StackRecapGRPOTrainer:
                     self.device,
                     progress_head=self.progress_head,
                     use_predicted_progress=self.use_predicted_progress,
+                    image_augment=self.image_augment,
                 )
                 all_actions.append(chunks.detach())
                 all_logp.append(logp.detach())
@@ -711,8 +750,12 @@ class StackRecapGRPOTrainer:
         self.env.reset_done()
         snapshot = self.env.snapshot()
         base_obs_np = self.env.observe_batch()
-        base_raw = _resolve_progress_obs(
+        base_obs_raw = _augment_raw_obs(
             _obs_numpy_to_raw(base_obs_np, self.device),
+            self.image_augment,
+        )
+        base_raw = _resolve_progress_obs(
+            base_obs_raw,
             device=self.device,
             progress_head=self.progress_head,
             use_predicted_progress=self.use_predicted_progress,
@@ -821,9 +864,12 @@ class StackRecapGRPOTrainer:
                     if bool(self.env.done.all()):
                         break
                     obs_raw = _resolve_progress_obs(
-                        _obs_numpy_to_raw(
-                            self.env.observe_batch(),
-                            self.device,
+                        _augment_raw_obs(
+                            _obs_numpy_to_raw(
+                                self.env.observe_batch(),
+                                self.device,
+                            ),
+                            self.image_augment,
                         ),
                         device=self.device,
                         progress_head=self.progress_head,

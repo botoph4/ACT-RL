@@ -59,6 +59,9 @@ class StackConfig:
     grasp_confirm_steps: int = 2
     contact_release_step: float = 0.004
     contact_placement_clearance: float = 0.002
+    finger_friction: tuple[float, float, float] = (1.8, 1.4, 0.02)
+    block_friction: tuple[float, float, float] = (1.4, 1.2, 0.02)
+    contact_condim: int = 4
     # Half-extents of each 0.04 m block.  The grasp is a kinematic centre
     # attachment between the fingertips, so block stability does not depend on
     # finger-pad friction in this simulation.
@@ -260,6 +263,39 @@ class FrankaStackEnv:
         self._hand_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "hand")
         self._left_pad = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "left_finger_pad")
         self._right_pad = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "right_finger_pad")
+        finger_bodies = {
+            mujoco.mj_name2id(
+                self.model,
+                mujoco.mjtObj.mjOBJ_BODY,
+                "left_finger",
+            ),
+            mujoco.mj_name2id(
+                self.model,
+                mujoco.mjtObj.mjOBJ_BODY,
+                "right_finger",
+            ),
+        }
+        finger_geoms = [
+            geom_id
+            for geom_id in range(self.model.ngeom)
+            if int(self.model.geom_bodyid[geom_id]) in finger_bodies
+            and int(self.model.geom_contype[geom_id]) + int(
+                self.model.geom_conaffinity[geom_id]
+            )
+            > 0
+        ]
+        for geom_id in finger_geoms:
+            self.model.geom_friction[geom_id] = np.asarray(
+                self.cfg.finger_friction,
+                dtype=np.float64,
+            )
+            self.model.geom_condim[geom_id] = int(self.cfg.contact_condim)
+        for geom_id in self._cube_geoms:
+            self.model.geom_friction[geom_id] = np.asarray(
+                self.cfg.block_friction,
+                dtype=np.float64,
+            )
+            self.model.geom_condim[geom_id] = int(self.cfg.contact_condim)
         self._floor_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "floor")
         self._floor_original_rgba = self.model.geom_rgba[self._floor_id].copy()
         self._current_background_rgba = self._floor_original_rgba.copy()

@@ -288,6 +288,28 @@ def test_observable_environment_state() -> None:
     assert np.allclose(env_state[:3], env.gripper_pos())
     assert np.allclose(env_state[3:6], [*env.cfg.stack_xy, 0.06])
     assert env_state[6] == 0.0
+    for geom_name in ("left_finger_pad", "right_finger_pad"):
+        geom_id = mujoco.mj_name2id(
+            env.model,
+            mujoco.mjtObj.mjOBJ_GEOM,
+            geom_name,
+        )
+        assert np.allclose(
+            env.model.geom_friction[geom_id],
+            env.cfg.finger_friction,
+        )
+        assert int(env.model.geom_condim[geom_id]) == env.cfg.contact_condim
+    for geom_name in CUBE_NAMES:
+        geom_id = mujoco.mj_name2id(
+            env.model,
+            mujoco.mjtObj.mjOBJ_GEOM,
+            geom_name,
+        )
+        assert np.allclose(
+            env.model.geom_friction[geom_id],
+            env.cfg.block_friction,
+        )
+        assert int(env.model.geom_condim[geom_id]) == env.cfg.contact_condim
     action = np.zeros(8, dtype=np.float32)
     action[7] = 0.04
     _, reward, _, info = env.step(action)
@@ -718,6 +740,7 @@ def test_advantage_conditioning_and_recap_grpo(dataset_root: Path) -> None:
             env_state_dim=19,
         ),
         use_predicted_progress=True,
+        image_augment=ImageAugmentConfig().scaled(0.25),
         seed=0,
     )
     try:
@@ -784,6 +807,7 @@ def test_advantage_conditioning_and_recap_grpo(dataset_root: Path) -> None:
             env_state_dim=19,
         ),
         use_predicted_progress=True,
+        image_augment=ImageAugmentConfig().scaled(0.25),
         full_episode_groups=True,
         seed=0,
     )
