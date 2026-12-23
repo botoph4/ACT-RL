@@ -77,13 +77,91 @@ viewer 和 evaluation 会优先加载同目录的 `referee.pt`，也可以用
 `--referee-checkpoint` 显式指定。裁判员的确认阶段作为 ACT 的 progress 条件输入；
 确认 1.0 后停止推理。
 
+### 当前本地 MuJoCo 指令
+
+在本地 `ACT-RL` 根目录执行：
+
 ```bash
-mjpython scripts/view_franka_stack_lerobot_rl.py \
-  --checkpoint /path/to/checkpoint_bc.pt \
+cd /Users/xingchenli/Documents/dev/ACT-RL
+
+OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
+uv run --offline \
+  --project /Users/xingchenli/Documents/dev/lerobot-v0.7 \
+  --with mujoco \
+  mjpython scripts/view_franka_stack_lerobot_rl.py \
+  --checkpoint results/franka/stack_contact_500_observable_bg_dual_128/act_bc_rl_chunk16_prefix/checkpoint_bc.pt \
   --policy act \
-  --referee-checkpoint /path/to/referee.pt \
+  --episodes 10 \
+  --device cpu \
+  --chunk-overlap-steps 4 \
+  --joint-smoothing-alpha 0.65 \
+  --referee-checkpoint results/franka/stack_contact_500_observable_bg_dual_128/act_bc_rl_chunk16_prefix/referee.pt \
   --referee-threshold 0.99 \
-  --referee-confirm-updates 5
+  --referee-confirm-updates 5 \
+  --stop-on-referee
+```
+
+`referee.pt` 位于 `checkpoint_bc.pt` 同目录时，`--referee-checkpoint` 可以省略，
+viewer 会自动发现并加载同目录裁判员。
+
+页面右下角显示腕部相机和第三视角相机。顶部 `progress actual` 是仿真环境真值，
+只用于对照；`predicted` 是裁判员有序确认后的阶段分数。终端每局结束打印：
+
+```text
+referee_success
+ground_truth_success
+referee_stopped
+```
+
+### 核心代码流程
+
+入口位于 `scripts/view_franka_stack_lerobot_rl.py`。每个 episode 创建独立顺序
+门控：
+
+```python
+referee_gate = SequentialRefereeGate(
+    confirm_updates=5,
+    completion_threshold=0.99,
+)
+```
+
+每次 ACT 需要生成新 chunk 时，先执行裁判员：
+
+```python
+referee_prediction = referee.predict(head_obs)
+gate_state = referee_gate.update(referee_prediction)
+predicted_progress = gate_state.score
+
+if stop_on_referee and gate_state.complete:
+    referee_stopped = True
+    break
+```
+
+裁判员分数作为 ACT 的 progress 条件输入：
+
+```python
+raw_obs["observation.progress"] = torch.tensor(
+    [[predicted_progress]],
+    dtype=torch.float32,
+)
+policy_batch = raw_obs_to_policy_batch(
+    raw_obs,
+    device=device,
+    condition_on_progress=True,
+)
+```
+
+门控确认阶段 `1.0` 后，循环在调用 ACT `mean_fn()` 之前退出，因此不会继续生成和
+执行新动作。裁判员网络与门控实现位于 `src/stack_referee.py`。
+
+当前本地文件：
+
+```text
+results/franka/stack_contact_500_observable_bg_dual_128/
+  act_bc_rl_chunk16_prefix/
+    checkpoint_bc.pt
+    referee.pt
+    referee_metrics.json
 ```
 
 ## 首版闭环结果与信息边界
