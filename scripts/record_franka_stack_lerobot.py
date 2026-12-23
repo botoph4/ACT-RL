@@ -52,7 +52,10 @@ from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from src.franka_stack_demos import generate_stack_demos
 from src.franka_stack_env import (
     CUBE_NAMES,
+    THIRD_PERSON_CAMERA_FOVY,
     THIRD_PERSON_CAMERA_NAME,
+    THIRD_PERSON_CAMERA_POS,
+    THIRD_PERSON_CAMERA_TARGET,
     StackConfig,
     ThirdPersonCameraRenderer,
     WristCameraRenderer,
@@ -302,6 +305,8 @@ def main() -> None:
         "grasp_attempts": 0,
         "aligned_grasps": 0,
         "grasp_yaw_errors": [],
+        "contact_frames": 0,
+        "lift_ready_frames": 0,
     }
 
     def frame_callback(env, obs, action, progress, episode, step) -> None:
@@ -317,6 +322,8 @@ def main() -> None:
         contact_label, lift_ready_label = env.contact_and_lift_ready(
             action[7]
         )
+        stats["contact_frames"] += int(contact_label > 0.5)
+        stats["lift_ready_frames"] += int(lift_ready_label > 0.5)
         if progress < 0.15:
             progress_value = args.progress_values[0]
         elif progress < 0.45:
@@ -455,6 +462,9 @@ def main() -> None:
         "third_person_camera": (
             THIRD_PERSON_CAMERA_NAME if args.use_third_person else None
         ),
+        "third_person_camera_pos": list(THIRD_PERSON_CAMERA_POS),
+        "third_person_camera_target": list(THIRD_PERSON_CAMERA_TARGET),
+        "third_person_camera_fovy": THIRD_PERSON_CAMERA_FOVY,
         "grasp_mode": cfg.grasp_mode,
         "randomize": args.randomize,
         "randomize_yaw": args.randomize_yaw,
@@ -487,6 +497,8 @@ def main() -> None:
         "episodes_recorded": int(loaded.meta.total_episodes),
         "episodes_discarded": stats["discarded"],
         "frames": int(loaded.meta.total_frames),
+        "contact_frames": int(stats["contact_frames"]),
+        "lift_ready_frames": int(stats["lift_ready_frames"]),
         "features": list(loaded.meta.features),
         "video_backend": loaded._video_backend,
         "preview": str(preview_path),

@@ -375,8 +375,12 @@ def main() -> None:
             device=device,
             window=int(contact_config.get("window", 16)),
         )
-        data.contact = contact_probabilities[:, :1].clone()
-        data.lift_ready = contact_probabilities[:, 1:2].clone()
+        data.contact = (
+            contact_probabilities[:, :1] >= 0.5
+        ).float()
+        data.lift_ready = (
+            contact_probabilities[:, 1:2] >= 0.5
+        ).float()
         contact_observation = True
         contact_referee_labels = str(args.contact_referee_checkpoint)
         print(

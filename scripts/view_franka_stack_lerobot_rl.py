@@ -234,6 +234,8 @@ def sync_viewer(
     episodes: int,
     steps: int,
     predicted_progress: float,
+    contact_probability: float = 0.0,
+    lift_ready_probability: float = 0.0,
     wrist_renderer: WristCameraRenderer | None = None,
     third_person_renderer: ThirdPersonCameraRenderer | None = None,
     success: bool = False,
@@ -289,7 +291,12 @@ def sync_viewer(
             (
                 font,
                 mujoco.mjtGridPos.mjGRID_TOPRIGHT,
-                f"progress actual: {env.progress():.2f}\npredicted: {predicted_progress:.2f}",
+                (
+                    f"progress actual: {env.progress():.2f}\n"
+                    f"predicted: {predicted_progress:.2f}\n"
+                    f"contact: {contact_probability:.2f} "
+                    f"lift_ready: {lift_ready_probability:.2f}"
+                ),
                 pip_label,
             ),
             (
@@ -513,8 +520,10 @@ def main() -> None:
                                     robot_state,
                                     np.asarray(
                                         [
-                                            contact_probability,
-                                            lift_ready_probability,
+                                            float(contact_probability >= 0.5),
+                                            float(
+                                                lift_ready_probability >= 0.5
+                                            ),
                                         ],
                                         dtype=np.float32,
                                     ),
@@ -620,6 +629,8 @@ def main() -> None:
                             episodes=args.episodes,
                             steps=steps,
                             predicted_progress=predicted_progress,
+                            contact_probability=contact_probability,
+                            lift_ready_probability=lift_ready_probability,
                             wrist_renderer=wrist_view_renderer,
                             third_person_renderer=third_person_view_renderer,
                         )
@@ -661,6 +672,8 @@ def main() -> None:
                     episodes=args.episodes,
                     steps=steps,
                     predicted_progress=predicted_progress,
+                    contact_probability=contact_probability,
+                    lift_ready_probability=lift_ready_probability,
                     wrist_renderer=None,
                     third_person_renderer=None,
                     success=reported_ok,

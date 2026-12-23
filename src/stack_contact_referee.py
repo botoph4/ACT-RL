@@ -3,18 +3,93 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pyarrow.parquet as pq
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .lerobot_stack_act import StackDatasetArrays
+from .lerobot_stack_act import (
+    CONTACT_KEY,
+    LIFT_READY_KEY,
+    StackDatasetArrays,
+    WRENCH_KEY,
+)
 
 
 WRENCH_DIM = 6
+
+
+@dataclass
+class WrenchDatasetData:
+    wrench: torch.Tensor
+    contact: torch.Tensor
+    lift_ready: torch.Tensor
+    episode_lengths: list[int]
+    fps: int
+
+    @property
+    def frame_count(self) -> int:
+        return int(self.wrench.shape[0])
+
+    @property
+    def episode_count(self) -> int:
+        return len(self.episode_lengths)
+
+
+def load_wrench_dataset(root: str | Path) -> WrenchDatasetData:
+    """Load only numeric contact data; this avoids decoding camera videos."""
+    root = Path(root)
+    info = json.loads((root / "meta" / "info.json").read_text())
+    files = sorted((root / "data").glob("chunk-*/*.parquet"))
+    if not files:
+        raise FileNotFoundError(f"no parquet data found under {root / 'data'}")
+    tables = [
+        pq.read_table(
+            path,
+            columns=[WRENCH_KEY, CONTACT_KEY, LIFT_READY_KEY, "episode_index"],
+        )
+        for path in files
+    ]
+    wrench_parts = []
+    contact_parts = []
+    lift_parts = []
+    episode_parts = []
+    for table in tables:
+        wrench_parts.append(
+            torch.from_numpy(
+                np.asarray(table[WRENCH_KEY].to_pylist(), dtype=np.float32)
+            )
+        )
+        contact_parts.append(
+            torch.from_numpy(
+                np.asarray(table[CONTACT_KEY].to_pylist(), dtype=np.float32)
+            ).reshape(-1, 1)
+        )
+        lift_parts.append(
+            torch.from_numpy(
+                np.asarray(table[LIFT_READY_KEY].to_pylist(), dtype=np.float32)
+            ).reshape(-1, 1)
+        )
+        episode_parts.append(
+            np.asarray(table["episode_index"].to_numpy(), dtype=np.int64)
+        )
+    wrench = torch.cat(wrench_parts)
+    contact = torch.cat(contact_parts)
+    lift_ready = torch.cat(lift_parts)
+    episodes = np.concatenate(episode_parts)
+    _, counts = np.unique(episodes, return_counts=True)
+    return WrenchDatasetData(
+        wrench=wrench,
+        contact=contact,
+        lift_ready=lift_ready,
+        episode_lengths=[int(value) for value in counts],
+        fps=int(info["fps"]),
+    )
 
 
 def _causal_conv1d(

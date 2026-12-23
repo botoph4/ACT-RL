@@ -186,8 +186,8 @@ def evaluate_policy(
                             robot_state,
                             np.asarray(
                                 [
-                                    contact_probability,
-                                    lift_ready_probability,
+                                    float(contact_probability >= 0.5),
+                                    float(lift_ready_probability >= 0.5),
                                 ],
                                 dtype=np.float32,
                             ),

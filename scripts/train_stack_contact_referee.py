@@ -19,8 +19,8 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.lerobot_stack_act import load_stack_dataset
 from src.stack_contact_referee import (
+    load_wrench_dataset,
     train_wrench_contact_referee,
 )
 
@@ -51,17 +51,13 @@ def main() -> None:
         torch.set_num_threads(1)
     args.output.mkdir(parents=True, exist_ok=True)
     print(f"device: {device}")
-    data = load_stack_dataset(
-        args.dataset,
-        args.repo_id,
-        image_size=args.image_size,
-        episode_limit=args.episodes_limit,
-    )
-    if data.wrench is None or data.contact is None or data.lift_ready is None:
-        raise ValueError(
-            "dataset must contain observation.wrench, observation.contact, "
-            "and observation.lift_ready"
-        )
+    data = load_wrench_dataset(args.dataset)
+    if args.episodes_limit is not None:
+        keep = int(sum(data.episode_lengths[: args.episodes_limit]))
+        data.wrench = data.wrench[:keep]
+        data.contact = data.contact[:keep]
+        data.lift_ready = data.lift_ready[:keep]
+        data.episode_lengths = data.episode_lengths[: args.episodes_limit]
     print(
         f"dataset: episodes={data.episode_count} frames={data.frame_count} "
         f"wrench={tuple(data.wrench.shape)}"
