@@ -40,6 +40,9 @@ from .stack_image_augment import ImageAugmentConfig, augment_wrist_images
 IMAGE_KEY = "observation.images.wrist"
 THIRD_PERSON_IMAGE_KEY = "observation.images.third_person"
 PROGRESS_KEY = "observation.progress"
+WRENCH_KEY = "observation.wrench"
+CONTACT_KEY = "observation.contact"
+LIFT_READY_KEY = "observation.lift_ready"
 
 ROBOT_STATE_DIM = 8  # 7 arm joints + finger opening
 ENV_STATE_DIM = 19  # gripper (3) + blocks (9) + target (3) + grasped (1) + yaws (3)
@@ -79,6 +82,7 @@ def _cached_resnet18_weights() -> str | None:
 def build_stack_act_config(
     device: str = "cpu",
     image_size: int = 64,
+    robot_state_dim: int = ROBOT_STATE_DIM,
     use_env_state: bool = True,
     env_state_dim: int = ENV_STATE_DIM,
     condition_on_progress: bool = False,
@@ -93,7 +97,10 @@ def build_stack_act_config(
     exec_horizon: int = EXEC,
 ) -> ACTConfig:
     input_features = {
-        OBS_STATE: PolicyFeature(FeatureType.STATE, (ROBOT_STATE_DIM,)),
+        OBS_STATE: PolicyFeature(
+            FeatureType.STATE,
+            (int(robot_state_dim),),
+        ),
         IMAGE_KEY: PolicyFeature(FeatureType.VISUAL, (3, image_size, image_size)),
     }
     if use_third_person:
@@ -158,9 +165,17 @@ def raw_obs_to_policy_batch(
 ) -> dict[str, torch.Tensor]:
     """Convert recorded physical observations into the policy input domain."""
     state = _as_tensor(raw_obs[OBS_STATE], device).float().clone()
-    if state.ndim != 2 or state.shape[-1] != ROBOT_STATE_DIM:
-        raise ValueError(f"Expected state (B, {ROBOT_STATE_DIM}), got {tuple(state.shape)}")
-    state = state * STATE_SCALE.to(state.device)
+    if state.ndim != 2 or state.shape[-1] < ROBOT_STATE_DIM:
+        raise ValueError(
+            f"Expected state (B, >={ROBOT_STATE_DIM}), got {tuple(state.shape)}"
+        )
+    state_scale = torch.ones(
+        state.shape[-1],
+        dtype=torch.float32,
+        device=state.device,
+    )
+    state_scale[:ROBOT_STATE_DIM] = STATE_SCALE.to(state.device)
+    state = state * state_scale
 
     def normalize_image(key: str) -> torch.Tensor:
         image = _as_tensor(raw_obs[key], device)
@@ -254,6 +269,9 @@ class StackDatasetArrays:
     image_size: int
     episode_count: int
     third_person_images: torch.Tensor | None = None  # uint8 NCHW
+    wrench: torch.Tensor | None = None  # float32 [N, 6]
+    contact: torch.Tensor | None = None  # float32 [N, 1]
+    lift_ready: torch.Tensor | None = None  # float32 [N, 1]
 
     @property
     def frame_count(self) -> int:
@@ -297,15 +315,24 @@ def load_stack_dataset(
     if missing:
         raise ValueError(f"Dataset is missing required features: {missing}")
     has_third_person = THIRD_PERSON_IMAGE_KEY in ds.meta.features
+    has_wrench = WRENCH_KEY in ds.meta.features
+    has_contact = CONTACT_KEY in ds.meta.features
+    has_lift_ready = LIFT_READY_KEY in ds.meta.features
 
     ep_states, ep_envs, ep_images, ep_progress, ep_actions, lengths = [], [], [], [], [], []
     ep_third_person: list[torch.Tensor] = []
+    ep_wrench: list[torch.Tensor] = []
+    ep_contact: list[torch.Tensor] = []
+    ep_lift_ready: list[torch.Tensor] = []
     current_episode: int | None = None
     current: dict[str, list[torch.Tensor]] = {
         "state": [],
         "env": [],
         "image": [],
         "third_person_image": [],
+        "wrench": [],
+        "contact": [],
+        "lift_ready": [],
         "progress": [],
         "action": [],
     }
@@ -332,6 +359,12 @@ def load_stack_dataset(
             ep_third_person.append(
                 torch.stack(current["third_person_image"])
             )
+        if has_wrench:
+            ep_wrench.append(torch.stack(current["wrench"]))
+        if has_contact:
+            ep_contact.append(torch.stack(current["contact"]))
+        if has_lift_ready:
+            ep_lift_ready.append(torch.stack(current["lift_ready"]))
         ep_progress.append(torch.stack(current["progress"]))
         ep_actions.append(torch.stack(current["action"]))
         lengths.append(len(current["state"]))
@@ -340,6 +373,9 @@ def load_stack_dataset(
             "env": [],
             "image": [],
             "third_person_image": [],
+            "wrench": [],
+            "contact": [],
+            "lift_ready": [],
             "progress": [],
             "action": [],
         }
@@ -364,6 +400,18 @@ def load_stack_dataset(
             current["third_person_image"].append(
                 image_to_u8(item, THIRD_PERSON_IMAGE_KEY)
             )
+        if has_wrench:
+            current["wrench"].append(
+                item[WRENCH_KEY].detach().cpu().float().reshape(6)
+            )
+        if has_contact:
+            current["contact"].append(
+                item[CONTACT_KEY].detach().cpu().float().reshape(1)
+            )
+        if has_lift_ready:
+            current["lift_ready"].append(
+                item[LIFT_READY_KEY].detach().cpu().float().reshape(1)
+            )
         current["progress"].append(
             item[PROGRESS_KEY].detach().cpu().float().reshape(1)
         )
@@ -383,6 +431,12 @@ def load_stack_dataset(
         torch.cat(ep_third_person) if has_third_person else None
     )
     ep_third_person.clear()
+    wrench = torch.cat(ep_wrench) if has_wrench else None
+    ep_wrench.clear()
+    contact = torch.cat(ep_contact) if has_contact else None
+    ep_contact.clear()
+    lift_ready = torch.cat(ep_lift_ready) if has_lift_ready else None
+    ep_lift_ready.clear()
     progress = torch.cat(ep_progress)
     actions = torch.cat(ep_actions)
 
@@ -410,6 +464,9 @@ def load_stack_dataset(
         image_size=int(image_size),
         episode_count=len(lengths),
         third_person_images=third_person_images,
+        wrench=wrench,
+        contact=contact,
+        lift_ready=lift_ready,
     )
 
 
@@ -439,8 +496,18 @@ def _make_bc_batch(
                 third_person_images,
                 image_augment,
             )
+    states = data.states[starts]
+    if data.contact is not None and data.lift_ready is not None:
+        states = torch.cat(
+            [
+                states,
+                data.contact[starts],
+                data.lift_ready[starts],
+            ],
+            dim=-1,
+        )
     raw_obs = {
-        OBS_STATE: data.states[starts],
+        OBS_STATE: states,
         OBS_ENV_STATE: data.env_states[starts],
         IMAGE_KEY: images,
     }
@@ -453,7 +520,7 @@ def _make_bc_batch(
                     "use_predicted_progress requires a supervised progress_head"
                 )
             head_obs = {
-                OBS_STATE: data.states[starts].to(device),
+                OBS_STATE: states.to(device),
                 **{
                     key: value.to(device)
                     for key, value in raw_obs.items()
@@ -1323,7 +1390,10 @@ class WristProgressHead(nn.Module):
         )
 
     def forward(self, raw_obs: dict[str, torch.Tensor]) -> torch.Tensor:
-        state = raw_obs[OBS_STATE].float() * self.state_scale
+        state = (
+            raw_obs[OBS_STATE][..., :ROBOT_STATE_DIM].float()
+            * self.state_scale
+        )
         image = raw_obs[IMAGE_KEY]
         if image.dtype == torch.uint8:
             image = image.float() / 255.0

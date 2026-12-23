@@ -61,6 +61,10 @@ from src.lerobot_stack_act import (
 )
 from src.lerobot_stack_eval import evaluate_policy, selection_score
 from src.stack_recap_grpo import StackRecapGRPOTrainer
+from src.stack_contact_referee import (
+    load_wrench_contact_referee,
+    predict_wrench_contact_referee,
+)
 from src.stack_rl import FrankaStackWristVectorEnv, StackPPOTrainer
 from src.stack_image_augment import ImageAugmentConfig
 
@@ -151,6 +155,12 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=1.0,
         help="scale all camera augmentation limits; 1.0 is the default range",
+    )
+    parser.add_argument(
+        "--contact-referee-checkpoint",
+        type=Path,
+        default=None,
+        help="frozen wrench TCN whose two predictions become ACT state inputs",
     )
     parser.add_argument(
         "--prefix-conditioning",
@@ -347,6 +357,36 @@ def main() -> None:
         f"dataset: episodes={data.episode_count} frames={data.frame_count} "
         f"chunks={data.sample_count} fps={data.fps} image={data.image_size}"
     )
+    contact_observation = False
+    contact_referee_labels = None
+    if args.contact_referee_checkpoint is not None:
+        if data.wrench is None or data.contact is None or data.lift_ready is None:
+            raise ValueError(
+                "contact referee observation requires wrench and contact labels "
+                "in the training dataset"
+            )
+        contact_referee, contact_config = load_wrench_contact_referee(
+            args.contact_referee_checkpoint,
+            device=device,
+        )
+        contact_probabilities = predict_wrench_contact_referee(
+            contact_referee,
+            data,
+            device=device,
+            window=int(contact_config.get("window", 16)),
+        )
+        data.contact = contact_probabilities[:, :1].clone()
+        data.lift_ready = contact_probabilities[:, 1:2].clone()
+        contact_observation = True
+        contact_referee_labels = str(args.contact_referee_checkpoint)
+        print(
+            "added frozen contact referee predictions to ACT state: "
+            f"{args.contact_referee_checkpoint}"
+        )
+    elif data.contact is not None and data.lift_ready is not None:
+        contact_observation = True
+        contact_referee_labels = "dataset labels"
+    robot_state_dim = ROBOT_STATE_DIM + (2 if contact_observation else 0)
     env_state_dim = int(data.env_states.shape[1])
     progress_use_env_state = (
         bool(args.use_env_state and not args.use_third_person)
@@ -363,6 +403,7 @@ def main() -> None:
     policy_config = build_stack_act_config(
         device=device,
         image_size=args.image_size,
+        robot_state_dim=robot_state_dim,
         use_env_state=args.use_env_state,
         env_state_dim=env_state_dim,
         condition_on_progress=args.condition_on_progress,
@@ -535,7 +576,9 @@ def main() -> None:
             "joint_smoothing_alpha": args.joint_smoothing_alpha,
             "prefix_conditioning": args.prefix_conditioning,
             "prefix_max_length": args.prefix_max_length,
-            "robot_state_dim": ROBOT_STATE_DIM,
+            "robot_state_dim": robot_state_dim,
+            "contact_observation": contact_observation,
+            "contact_referee_labels": contact_referee_labels,
             "action_dim": ACTION_DIM,
             "normalization": {
                 "state_finger_scale": 25.0,

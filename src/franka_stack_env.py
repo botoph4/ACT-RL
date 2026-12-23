@@ -32,9 +32,13 @@ WRIST_CAMERA_QUAT = (0.191519, 0.680676, 0.680676, 0.191519)
 WRIST_CAMERA_FOVY = 75.0
 
 THIRD_PERSON_CAMERA_NAME = "third_person"
-THIRD_PERSON_CAMERA_POS = (1.10, -0.65, 0.78)
-THIRD_PERSON_CAMERA_TARGET = (0.42, 0.07, 0.12)
-THIRD_PERSON_CAMERA_FOVY = 55.0
+THIRD_PERSON_CAMERA_POS = (0.70, -0.30, 0.44)
+THIRD_PERSON_CAMERA_TARGET = (0.45, 0.06, 0.11)
+THIRD_PERSON_CAMERA_FOVY = 50.0
+
+GRIPPER_FORCE_SENSOR = "gripper_force"
+GRIPPER_TORQUE_SENSOR = "gripper_torque"
+GRIPPER_WRENCH_DIM = 6
 
 OBSERVABLE_ENV_STATE_DIM = 7  # gripper (3) + known stack target (3) + grasped (1)
 
@@ -161,7 +165,17 @@ def load_stack_model(xml_path: str | None = None) -> mujoco.MjModel:
         )
         >= 0
     )
-    if has_wrist and has_third:
+    wrench_sensors = (GRIPPER_FORCE_SENSOR, GRIPPER_TORQUE_SENSOR)
+    has_wrench = all(
+        mujoco.mj_name2id(
+            model,
+            mujoco.mjtObj.mjOBJ_SENSOR,
+            name,
+        )
+        >= 0
+        for name in wrench_sensors
+    )
+    if has_wrist and has_third and has_wrench:
         return model
 
     if not hasattr(mujoco, "MjSpec"):
@@ -198,6 +212,19 @@ def load_stack_model(xml_path: str | None = None) -> mujoco.MjModel:
             quat=quat.tolist(),
             fovy=THIRD_PERSON_CAMERA_FOVY,
         )
+    if not has_wrench:
+        if spec.site("gripper") is None:
+            raise RuntimeError("Panda 'gripper' site was not found for wrench sensors")
+        for name, sensor_type in (
+            (GRIPPER_FORCE_SENSOR, mujoco.mjtSensor.mjSENS_FORCE),
+            (GRIPPER_TORQUE_SENSOR, mujoco.mjtSensor.mjSENS_TORQUE),
+        ):
+            spec.add_sensor(
+                name=name,
+                type=sensor_type,
+                objtype=mujoco.mjtObj.mjOBJ_SITE,
+                objname="gripper",
+            )
     return spec.compile()
 
 
@@ -300,6 +327,18 @@ class FrankaStackEnv:
         self._floor_original_rgba = self.model.geom_rgba[self._floor_id].copy()
         self._current_background_rgba = self._floor_original_rgba.copy()
         self._gripper_site_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, "gripper")
+        self._wrench_sensor_adr: list[int] = []
+        for sensor_name in (GRIPPER_FORCE_SENSOR, GRIPPER_TORQUE_SENSOR):
+            sensor_id = mujoco.mj_name2id(
+                self.model,
+                mujoco.mjtObj.mjOBJ_SENSOR,
+                sensor_name,
+            )
+            if sensor_id < 0 or int(self.model.sensor_dim[sensor_id]) != 3:
+                raise RuntimeError(
+                    f"invalid '{sensor_name}' sensor in stack model"
+                )
+            self._wrench_sensor_adr.append(int(self.model.sensor_adr[sensor_id]))
         # Kinematic suction: when a block is grasped, its pose is overridden
         # every step to follow the gripper rigidly (no contact solver involved).
         self._grasped_name: str | None = None
@@ -475,6 +514,49 @@ class FrankaStackEnv:
 
     def gripper_pos(self) -> np.ndarray:
         return self.data.site("gripper").xpos.copy()
+
+    def gripper_wrench(self) -> np.ndarray:
+        """Return six-axis force/torque in the gripper site coordinate frame."""
+        wrench = np.empty(GRIPPER_WRENCH_DIM, dtype=np.float32)
+        for index, address in enumerate(self._wrench_sensor_adr):
+            wrench[index * 3 : index * 3 + 3] = self.data.sensordata[
+                address : address + 3
+            ]
+        return wrench
+
+    def contact_and_lift_ready(
+        self,
+        gripper_command: float,
+    ) -> tuple[float, float]:
+        """Planner-derived labels for the two-output contact referee.
+
+        ``contact`` means a finger pad is in contact with a block.
+        ``lift_ready`` is true after stable grasp formation at a pickup slot,
+        while the block is still near the table and before stack placement.
+        """
+        pad_contact = any(
+            count > 0 for count in self._contact_streak.values()
+        )
+        contact = float(pad_contact or self._grasped_name is not None)
+        lift_ready = 0.0
+        if (
+            contact > 0.5
+            and self._grasped_name is not None
+            and float(gripper_command) < 0.02
+        ):
+            cube_xy = self.cube_pos(self._grasped_name)[:2]
+            at_pick_location = (
+                float(
+                    np.linalg.norm(
+                        cube_xy
+                        - np.asarray(self.cfg.stack_xy, dtype=np.float64)
+                    )
+                )
+                > 0.07
+            )
+            near_grasp_height = float(self.gripper_pos()[2]) < 0.09
+            lift_ready = float(at_pick_location and near_grasp_height)
+        return contact, lift_ready
 
     def finger_open(self) -> float:
         return float((self.data.qpos[7] + self.data.qpos[8]) / 2.0)

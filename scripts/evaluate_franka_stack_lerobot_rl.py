@@ -32,6 +32,7 @@ if str(ROOT) not in sys.path:
 from src.franka_stack_env import StackConfig
 from src.lerobot_stack_eval import evaluate_policy, load_stack_checkpoint
 from src.stack_referee import load_visual_referee
+from src.stack_contact_referee import load_wrench_contact_referee
 
 
 def parse_args() -> argparse.Namespace:
@@ -85,6 +86,12 @@ def parse_args() -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=True,
     )
+    parser.add_argument(
+        "--contact-referee-checkpoint",
+        type=Path,
+        default=None,
+        help="six-axis wrench contact/lift-ready referee",
+    )
     parser.add_argument("--device", default="auto", choices=["auto", "cpu", "mps", "cuda"])
     parser.add_argument("--randomize", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument(
@@ -134,6 +141,20 @@ def main() -> None:
             device=device,
         )
         print(f"loaded visual referee: {referee_checkpoint}")
+    contact_referee_checkpoint = args.contact_referee_checkpoint
+    if contact_referee_checkpoint is None:
+        sibling_contact_referee = args.checkpoint.parent / "contact_referee.pt"
+        if sibling_contact_referee.exists():
+            contact_referee_checkpoint = sibling_contact_referee
+    contact_referee = None
+    contact_window = 16
+    if contact_referee_checkpoint is not None:
+        contact_referee, contact_config = load_wrench_contact_referee(
+            contact_referee_checkpoint,
+            device=device,
+        )
+        contact_window = int(contact_config.get("window", 16))
+        print(f"loaded contact referee: {contact_referee_checkpoint}")
     actor = bundle["actor"]
     deployment_class = bundle.get("deployment_advantage_class")
 
@@ -224,6 +245,8 @@ def main() -> None:
             referee_stop_threshold=args.referee_threshold,
             referee_confirm_updates=args.referee_confirm_updates,
             stop_on_referee=bool(args.stop_on_referee),
+            contact_referee=contact_referee,
+            contact_window=contact_window,
             use_third_person=bundle["use_third_person"],
             visual_progress_condition=bundle[
                 "visual_progress_condition"

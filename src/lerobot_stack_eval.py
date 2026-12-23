@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -65,6 +66,8 @@ def evaluate_policy(
     referee_stop_threshold: float = 0.99,
     referee_confirm_updates: int = 5,
     stop_on_referee: bool = False,
+    contact_referee=None,
+    contact_window: int = 16,
 ) -> dict[str, float]:
     """Run deterministic chunked inference and collect task/smoothness metrics."""
     if n_episodes < 1:
@@ -114,6 +117,11 @@ def evaluate_policy(
         try:
             env = FrankaStackEnv(config, seed=seed + i, model=model)
             obs = env.reset(seed=seed + i)
+            wrench_history = deque(
+                [env.gripper_wrench().copy()]
+                * int(contact_window),
+                maxlen=int(contact_window),
+            )
             done = False
             steps = 0
             cmd_vel_sum = cmd_acc_sum = cmd_jerk_sum = 0.0
@@ -159,8 +167,34 @@ def evaluate_policy(
             ):
                 rgb = renderer.render(env.data)
                 image = torch.from_numpy(rgb.transpose(2, 0, 1)).float().unsqueeze(0) / 255.0
+                robot_state = obs[:ROBOT_STATE_DIM]
+                contact_probability = 0.0
+                lift_ready_probability = 0.0
+                if contact_referee is not None:
+                    wrench_window = torch.from_numpy(
+                        np.asarray(wrench_history, dtype=np.float32)
+                    ).unsqueeze(0)
+                    prediction = contact_referee.predict(wrench_window)
+                    contact_probability = float(
+                        prediction.contact_probability[0].item()
+                    )
+                    lift_ready_probability = float(
+                        prediction.lift_ready_probability[0].item()
+                    )
+                    robot_state = np.concatenate(
+                        [
+                            robot_state,
+                            np.asarray(
+                                [
+                                    contact_probability,
+                                    lift_ready_probability,
+                                ],
+                                dtype=np.float32,
+                            ),
+                        ]
+                    )
                 raw_obs = {
-                    OBS_STATE: torch.from_numpy(obs[:ROBOT_STATE_DIM]).float().unsqueeze(0),
+                    OBS_STATE: torch.from_numpy(robot_state).float().unsqueeze(0),
                     OBS_ENV_STATE: torch.from_numpy(obs[ROBOT_STATE_DIM:])
                     .float()
                     .unsqueeze(0),
@@ -245,6 +279,7 @@ def evaluate_policy(
                         else controller.pop_action()
                     )
                     obs, _, done, info = env.step(action)
+                    wrench_history.append(env.gripper_wrench().copy())
                     steps += 1
                     cmd_vel_sum += float(info["command_vel_norm"])
                     cmd_acc_sum += float(info["command_acc_norm"])
@@ -362,6 +397,9 @@ def load_stack_checkpoint(
     checkpoint = torch.load(checkpoint_path, map_location=device)
     checkpoint_config = checkpoint.get("config", {})
     image_size = int(checkpoint_config.get("image_size", 64))
+    robot_state_dim = int(
+        checkpoint_config.get("robot_state_dim", ROBOT_STATE_DIM)
+    )
     use_env_state = bool(checkpoint_config.get("use_env_state", True))
     use_vae = bool(checkpoint_config.get("use_vae", True))
     env_state_dim = int(checkpoint_config.get("env_state_dim", 16))
@@ -391,6 +429,7 @@ def load_stack_checkpoint(
     policy_config = build_stack_act_config(
         device=str(device),
         image_size=image_size,
+        robot_state_dim=robot_state_dim,
         use_env_state=use_env_state,
         env_state_dim=env_state_dim,
         condition_on_progress=condition_on_progress,
@@ -474,6 +513,7 @@ def load_stack_checkpoint(
         "progress_head": progress_head,
         "actor": actor,
         "image_size": image_size,
+        "robot_state_dim": robot_state_dim,
         "env_state_dim": env_state_dim,
         "include_yaw": bool(
             checkpoint_config.get("include_yaw", env_state_dim > 16)

@@ -70,6 +70,12 @@ from src.stack_chunk_controller import (
     ChunkedActionController,
     cross_chunk_acceleration_loss,
 )
+from src.stack_contact_referee import (
+    ContactLiftGate,
+    ContactPrediction,
+    WrenchContactReferee,
+    build_wrench_windows,
+)
 from src.stack_recovery import ScriptedRecoveryPlanner
 from src.stack_rl import FrankaStackWristVectorEnv, chunk_smoothness_loss
 from src.stack_image_augment import ImageAugmentConfig, augment_wrist_images
@@ -1012,6 +1018,54 @@ def test_visual_referee_and_sequential_gate() -> None:
     assert final.score == 1.0
 
 
+def test_wrench_contact_referee_and_lift_gate() -> None:
+    env = FrankaStackEnv(StackConfig(randomize=False), seed=0)
+    env.reset(seed=0)
+    wrench = env.gripper_wrench()
+    assert wrench.shape == (6,)
+    assert np.isfinite(wrench).all()
+
+    sequence = torch.arange(5 * 6, dtype=torch.float32).reshape(5, 6)
+    windows = build_wrench_windows(
+        sequence,
+        [5],
+        window=4,
+    )
+    assert windows.shape == (5, 4, 6)
+    assert torch.equal(windows[0, 0], sequence[0])
+    assert torch.equal(windows[-1, -1], sequence[-1])
+
+    model = WrenchContactReferee(window=4).eval()
+    with torch.no_grad():
+        logits = model(windows)
+        prediction = model.predict(windows[:1])
+    assert logits.shape == (5, 2)
+    assert prediction.contact_probability.shape == (1,)
+    assert prediction.lift_ready_probability.shape == (1,)
+
+    gate = ContactLiftGate(
+        contact_threshold=0.8,
+        lift_threshold=0.8,
+        confirm_updates=2,
+    )
+    contact_only = ContactPrediction(
+        logits=torch.zeros(1, 2),
+        contact_probability=torch.tensor([0.95]),
+        lift_ready_probability=torch.tensor([0.2]),
+    )
+    both = ContactPrediction(
+        logits=torch.zeros(1, 2),
+        contact_probability=torch.tensor([0.95]),
+        lift_ready_probability=torch.tensor([0.95]),
+    )
+    gate.update(contact_only)
+    assert not gate.lift_requested
+    gate.update(both)
+    assert not gate.lift_requested
+    gate.update(both)
+    assert gate.lift_requested
+
+
 def test_bc_prefix_conditioning_gradient() -> None:
     policy = ACTPolicy(
         build_stack_act_config(
@@ -1111,6 +1165,8 @@ def main() -> None:
     print("PASS task progress requires ordered green -> red -> blue stacking")
     test_visual_referee_and_sequential_gate()
     print("PASS image-only referee / ordered confidence gate")
+    test_wrench_contact_referee_and_lift_gate()
+    print("PASS wrench contact referee / two-output automatic lift gate")
     test_bc_prefix_conditioning_gradient()
     print("PASS BC committed-prefix / self-prefix / boundary objective")
     test_viewer_overlay_layout()

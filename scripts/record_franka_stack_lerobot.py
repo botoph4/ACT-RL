@@ -60,8 +60,11 @@ from src.franka_stack_env import (
     load_stack_model,
 )
 from src.lerobot_stack_act import (
+    CONTACT_KEY,
+    LIFT_READY_KEY,
     ROBOT_STATE_DIM,
     THIRD_PERSON_IMAGE_KEY,
+    WRENCH_KEY,
 )
 
 
@@ -116,6 +119,21 @@ def build_features(
             "dtype": "float32",
             "shape": (8,),
             "names": [f"joint_target_{i}" for i in range(1, 8)] + ["gripper_target"],
+        },
+        WRENCH_KEY: {
+            "dtype": "float32",
+            "shape": (6,),
+            "names": ["fx", "fy", "fz", "tx", "ty", "tz"],
+        },
+        CONTACT_KEY: {
+            "dtype": "float32",
+            "shape": (1,),
+            "names": ["contact"],
+        },
+        LIFT_READY_KEY: {
+            "dtype": "float32",
+            "shape": (1,),
+            "names": ["lift_ready"],
         },
     }
     if include_third_person:
@@ -296,6 +314,9 @@ def main() -> None:
                 size=args.image_size,
             )
         rgb = renderer.render(env.data)
+        contact_label, lift_ready_label = env.contact_and_lift_ready(
+            action[7]
+        )
         if progress < 0.15:
             progress_value = args.progress_values[0]
         elif progress < 0.45:
@@ -329,6 +350,15 @@ def main() -> None:
                     dtype=torch.float32,
                 ),
                 ACTION_KEY: torch.from_numpy(np.asarray(action, dtype=np.float32)),
+                WRENCH_KEY: torch.from_numpy(env.gripper_wrench()),
+                CONTACT_KEY: torch.tensor(
+                    [contact_label],
+                    dtype=torch.float32,
+                ),
+                LIFT_READY_KEY: torch.tensor(
+                    [lift_ready_label],
+                    dtype=torch.float32,
+                ),
                 "task": TASK,
             }
         if third_person_renderer is not None:

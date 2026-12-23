@@ -24,6 +24,7 @@ os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 import argparse
 import sys
 import time
+from collections import deque
 from pathlib import Path
 
 import mujoco
@@ -62,6 +63,9 @@ from src.stack_chunk_controller import (
 from src.stack_referee import (
     SequentialRefereeGate,
     load_visual_referee,
+)
+from src.stack_contact_referee import (
+    load_wrench_contact_referee,
 )
 
 
@@ -145,6 +149,12 @@ def parse_args() -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="stop ACT inference when the referee confirms stage 1.0",
+    )
+    parser.add_argument(
+        "--contact-referee-checkpoint",
+        type=Path,
+        default=None,
+        help="six-axis wrench contact/lift-ready referee",
     )
     return parser.parse_args()
 
@@ -340,6 +350,24 @@ def main() -> None:
             f"loaded visual referee: {referee_checkpoint} "
             f"(labels={referee_config.get('labels_source', 'unknown')})"
         )
+    contact_referee_checkpoint = args.contact_referee_checkpoint
+    if contact_referee_checkpoint is None:
+        sibling_contact_referee = args.checkpoint.parent / "contact_referee.pt"
+        if sibling_contact_referee.exists():
+            contact_referee_checkpoint = sibling_contact_referee
+    contact_referee = None
+    contact_referee_config = {}
+    if contact_referee_checkpoint is not None:
+        contact_referee, contact_referee_config = (
+            load_wrench_contact_referee(
+                contact_referee_checkpoint,
+                device=device,
+            )
+        )
+        print(
+            f"loaded contact referee: {contact_referee_checkpoint} "
+            f"(window={contact_referee_config.get('window', 16)})"
+        )
 
     def conditioned_mean(
         policy_batch,
@@ -438,6 +466,13 @@ def main() -> None:
                 ),
                 initial_action=obs[:ROBOT_STATE_DIM],
             )
+            contact_window = int(contact_referee_config.get("window", 16))
+            wrench_history = deque(
+                [env.gripper_wrench().copy()] * contact_window,
+                maxlen=contact_window,
+            )
+            contact_probability = 0.0
+            lift_ready_probability = 0.0
             referee_gate = (
                 SequentialRefereeGate(
                     confirm_updates=args.referee_confirm_updates,
@@ -457,8 +492,36 @@ def main() -> None:
                             torch.from_numpy(rgb.transpose(2, 0, 1)).float().unsqueeze(0)
                             / 255.0
                         )
+                        robot_state = obs[:ROBOT_STATE_DIM]
+                        if contact_referee is not None:
+                            prediction = contact_referee.predict(
+                                torch.from_numpy(
+                                    np.asarray(
+                                        wrench_history,
+                                        dtype=np.float32,
+                                    )
+                                ).unsqueeze(0)
+                            )
+                            contact_probability = float(
+                                prediction.contact_probability[0].item()
+                            )
+                            lift_ready_probability = float(
+                                prediction.lift_ready_probability[0].item()
+                            )
+                            robot_state = np.concatenate(
+                                [
+                                    robot_state,
+                                    np.asarray(
+                                        [
+                                            contact_probability,
+                                            lift_ready_probability,
+                                        ],
+                                        dtype=np.float32,
+                                    ),
+                                ]
+                            )
                         raw_obs = {
-                            OBS_STATE: torch.from_numpy(obs[:ROBOT_STATE_DIM])
+                            OBS_STATE: torch.from_numpy(robot_state)
                             .float()
                             .unsqueeze(0),
                             OBS_ENV_STATE: torch.from_numpy(
@@ -542,6 +605,7 @@ def main() -> None:
                         )
 
                     obs, _, done, _ = env.step(controller.pop_action())
+                    wrench_history.append(env.gripper_wrench().copy())
                     steps += 1
 
                     if not args.headless:
