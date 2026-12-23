@@ -527,6 +527,20 @@ def _make_dagger_batch(
     )
 
 
+def _slice_bc_batch(
+    batch: dict[str, torch.Tensor | list[torch.Tensor]],
+    indices: torch.Tensor,
+) -> dict[str, torch.Tensor | list[torch.Tensor]]:
+    """Slice a policy batch for auxiliary forward passes."""
+    sliced: dict[str, torch.Tensor | list[torch.Tensor]] = {}
+    for key, value in batch.items():
+        if isinstance(value, list):
+            sliced[key] = [item[indices] for item in value]
+        else:
+            sliced[key] = value[indices]
+    return sliced
+
+
 def _optimise_bc_batch(
     policy: ACTPolicy,
     optimizer: torch.optim.Optimizer,
@@ -605,22 +619,25 @@ def _optimise_bc_batch(
             # prefixes must come from that same distribution rather than the
             # action-conditioned training forward used for the ordinary BC
             # loss above.
-            with torch.no_grad():
-                predicted_prefix = conditioned_act_mean(
-                    policy.model,
-                    batch,
-                    prefix_projector,
-                )
-            positions = torch.arange(steps, device=device).unsqueeze(0)
-            prefix_mask = (
-                (positions < prefix_len.unsqueeze(1))
-                & use_self.unsqueeze(1)
-            ).unsqueeze(-1)
-            prefix_target = torch.where(
-                prefix_mask,
-                predicted_prefix,
-                prefix_target,
-            )
+            self_ids = torch.nonzero(use_self, as_tuple=False).flatten()
+            if self_ids.numel() > 0:
+                self_batch = _slice_bc_batch(batch, self_ids)
+                with torch.no_grad():
+                    predicted_prefix = conditioned_act_mean(
+                        policy.model,
+                        self_batch,
+                        prefix_projector,
+                    )
+                positions = torch.arange(steps, device=device).unsqueeze(0)
+                for row, sample_id in enumerate(self_ids.tolist()):
+                    prefix_mask = (
+                        positions < prefix_len[sample_id]
+                    ).unsqueeze(-1)
+                    prefix_target[sample_id] = torch.where(
+                        prefix_mask,
+                        predicted_prefix[row],
+                        prefix_target[sample_id],
+                    )
         prefix_prediction = conditioned_act_mean(
             policy.model,
             batch,
