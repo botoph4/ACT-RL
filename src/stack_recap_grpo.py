@@ -376,8 +376,18 @@ class StackRecapGRPOTrainer:
 
         starts = data.chunk_indices[valid, 0]
         action_ids = data.chunk_indices[valid, : self.c]
+        states = data.states[starts]
+        if data.contact is not None and data.lift_ready is not None:
+            states = torch.cat(
+                [
+                    states,
+                    data.contact[starts],
+                    data.lift_ready[starts],
+                ],
+                dim=-1,
+            )
         raw_obs = {
-            OBS_STATE: data.states[starts],
+            OBS_STATE: states,
             OBS_ENV_STATE: data.env_states[starts],
             IMAGE_KEY: data.images[starts],
             PROGRESS_KEY: data.progress[starts],

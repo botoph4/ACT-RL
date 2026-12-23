@@ -757,6 +757,8 @@ def main() -> None:
             seed=2000 + args.seed,
             image_size=args.image_size,
             use_third_person=args.use_third_person,
+            contact_referee=contact_referee,
+            contact_window=contact_window,
         )
         if is_recap:
             trainer = StackRecapGRPOTrainer(

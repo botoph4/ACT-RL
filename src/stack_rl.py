@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from typing import Any
 
 import numpy as np
@@ -51,10 +52,21 @@ class FrankaStackWristVectorEnv(FrankaStackVectorEnv):
         seed: int = 0,
         image_size: int = 64,
         use_third_person: bool = False,
+        contact_referee=None,
+        contact_window: int = 16,
     ):
         super().__init__(n_envs=n_envs, config=config, seed=seed)
         self.image_size = int(image_size)
         self.use_third_person = bool(use_third_person)
+        self.contact_referee = contact_referee
+        self.contact_window = int(contact_window)
+        self.wrench_history = [
+            deque(
+                [env.gripper_wrench().copy()] * self.contact_window,
+                maxlen=self.contact_window,
+            )
+            for env in self.envs
+        ]
         self.renderers = [
             WristCameraRenderer(model, size=self.image_size)
             for model in self.models
@@ -86,8 +98,26 @@ class FrankaStackWristVectorEnv(FrankaStackVectorEnv):
                     .transpose(2, 0, 1)
                     .copy()
                 )
+        robot_state = obs[:, :ROBOT_STATE_DIM].astype(np.float32, copy=True)
+        if self.contact_referee is not None:
+            windows = torch.from_numpy(
+                np.stack(
+                    [np.asarray(history, dtype=np.float32) for history in self.wrench_history]
+                )
+            ).to(next(self.contact_referee.parameters()).device)
+            prediction = self.contact_referee.predict(windows)
+            contact = (
+                prediction.contact_probability >= 0.5
+            ).float().cpu().numpy()[:, None]
+            lift_ready = (
+                prediction.lift_ready_probability >= 0.5
+            ).float().cpu().numpy()[:, None]
+            robot_state = np.concatenate(
+                [robot_state, contact, lift_ready],
+                axis=1,
+            )
         observation = {
-            OBS_STATE: obs[:, :ROBOT_STATE_DIM].astype(np.float32, copy=True),
+            OBS_STATE: robot_state,
             OBS_ENV_STATE: obs[:, ROBOT_STATE_DIM:].astype(np.float32, copy=True),
             IMAGE_KEY: np.stack(images, axis=0).astype(np.uint8),
             PROGRESS_KEY: np.asarray([[env.progress()] for env in self.envs], dtype=np.float32),
@@ -98,6 +128,42 @@ class FrankaStackWristVectorEnv(FrankaStackVectorEnv):
                 axis=0,
             ).astype(np.uint8)
         return observation
+
+    def step(self, actions: np.ndarray):
+        result = super().step(actions)
+        for history, env in zip(self.wrench_history, self.envs):
+            history.append(env.gripper_wrench().copy())
+        return result
+
+    def reset_done(self) -> None:
+        done_before = self.done.copy()
+        super().reset_done()
+        for index in np.flatnonzero(done_before):
+            wrench = self.envs[int(index)].gripper_wrench().copy()
+            self.wrench_history[int(index)] = deque(
+                [wrench] * self.contact_window,
+                maxlen=self.contact_window,
+            )
+
+    def snapshot(self) -> dict[str, object]:
+        state = super().snapshot()
+        state["wrench_history"] = [
+            np.asarray(history, dtype=np.float32).copy()
+            for history in self.wrench_history
+        ]
+        return state
+
+    def restore(self, state: dict[str, object]) -> None:
+        super().restore(state)
+        histories = state.get("wrench_history")
+        if histories is not None:
+            self.wrench_history = [
+                deque(
+                    [row.copy() for row in np.asarray(history, dtype=np.float32)],
+                    maxlen=self.contact_window,
+                )
+                for history in histories
+            ]
 
     def close(self) -> None:
         for renderer in self.renderers:
@@ -144,7 +210,10 @@ def _conditioned_policy_batch(
 
 
 def critic_features(raw_obs: dict[str, torch.Tensor]) -> torch.Tensor:
-    state = raw_obs[OBS_STATE].float() * STATE_SCALE.to(raw_obs[OBS_STATE].device)
+    state = (
+        raw_obs[OBS_STATE][..., :ROBOT_STATE_DIM].float()
+        * STATE_SCALE.to(raw_obs[OBS_STATE].device)
+    )
     env_state = raw_obs[OBS_ENV_STATE].float()
     progress = raw_obs.get(PROGRESS_KEY)
     if progress is None:

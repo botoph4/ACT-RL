@@ -1065,6 +1065,25 @@ def test_wrench_contact_referee_and_lift_gate() -> None:
     gate.update(both)
     assert gate.lift_requested
 
+    vector = FrankaStackWristVectorEnv(
+        n_envs=2,
+        config=StackConfig(randomize=False, randomize_background=False),
+        seed=0,
+        image_size=32,
+        contact_referee=model,
+        contact_window=4,
+    )
+    try:
+        observation = vector.observe_batch()
+        assert observation[OBS_STATE].shape == (2, 10)
+        snapshot = vector.snapshot()
+        vector.step(torch.zeros(2, 8).numpy())
+        vector.restore(snapshot)
+        restored = vector.observe_batch()
+        assert restored[OBS_STATE].shape == (2, 10)
+    finally:
+        vector.close()
+
 
 def test_bc_prefix_conditioning_gradient() -> None:
     policy = ACTPolicy(
