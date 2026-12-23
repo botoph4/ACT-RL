@@ -56,3 +56,17 @@ backbone 时仍训练 advantage embedding 和 prefix projector。
 `--chunk-overlap-steps`、`--joint-smoothing-alpha` 和
 `--boundary-smoothness-weight` 调整。旧检查点继续按其自身
 `chunk_size/exec_horizon` 加载，不强制切换为 16/8。
+
+## 旧检查点的运行时对照
+
+用旧 8/6 checkpoint、同一 seed 1000，仅启用 4 步重叠与
+`joint_smoothing_alpha=0.65`，不改变模型权重：
+
+| 配置 | 成功率 | 步数 | 关节命令 jerk | 实际关节加速度 RMS |
+| --- | ---: | ---: | ---: | ---: |
+| 原始执行 | 100% | 785 | 0.01275 | 31.09 |
+| 重叠 + 因果滤波 | 100% | 840 | **0.00781** | **22.24** |
+
+运行时平滑把命令 jerk 降低约 39%、实际关节加速度降低约 28%，但单场景执行增加
+55 步。这说明执行层能够直接抑制腕部晃动，也说明只加滤波会产生延迟；需要
+16/8 prefix-conditioned 重训让策略提前补偿该延迟。
