@@ -173,7 +173,9 @@ def evaluate_policy(
                 if contact_referee is not None:
                     wrench_window = torch.from_numpy(
                         np.asarray(wrench_history, dtype=np.float32)
-                    ).unsqueeze(0)
+                    ).unsqueeze(0).to(
+                        next(contact_referee.parameters()).device
+                    )
                     prediction = contact_referee.predict(wrench_window)
                     contact_probability = float(
                         prediction.contact_probability[0].item()

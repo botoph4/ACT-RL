@@ -514,6 +514,57 @@ def main() -> None:
             boundary_weight=args.bc_boundary_weight,
         )
         print(f"BC finished in {time.time() - started:.1f}s")
+        torch.save(
+            {
+                "model_type": "lerobot_act_wrist_stack",
+                "policy": {
+                    key: value.detach().cpu()
+                    for key, value in policy.state_dict().items()
+                },
+                "progress_head": {
+                    key: value.detach().cpu()
+                    for key, value in progress_head.state_dict().items()
+                },
+                "prefix_projector": (
+                    {
+                        key: value.detach().cpu()
+                        for key, value in prefix_projector.state_dict().items()
+                    }
+                    if prefix_projector is not None
+                    else None
+                ),
+                "config": {
+                    "image_size": args.image_size,
+                    "robot_state_dim": robot_state_dim,
+                    "use_env_state": args.use_env_state,
+                    "use_third_person": args.use_third_person,
+                    "progress_use_env_state": progress_use_env_state,
+                    "visual_progress_condition": visual_progress_condition,
+                    "use_vae": args.use_vae,
+                    "env_state_dim": env_state_dim,
+                    "include_yaw": True,
+                    "grasp_mode": args.grasp_mode,
+                    "condition_on_progress": args.condition_on_progress,
+                    "randomize_background": args.randomize_background,
+                    "image_augment": args.image_augment,
+                    "image_augment_config": (
+                        image_augment_config.to_dict()
+                        if image_augment_config is not None
+                        else None
+                    ),
+                    "chunk_size": CHUNK,
+                    "exec_horizon": EXEC,
+                    "chunk_overlap_steps": args.chunk_overlap_steps,
+                    "joint_smoothing_alpha": args.joint_smoothing_alpha,
+                    "prefix_conditioning": args.prefix_conditioning,
+                    "contact_observation": contact_observation,
+                    "contact_referee_labels": contact_referee_labels,
+                    "contact_referee_window": contact_window,
+                },
+            },
+            args.output / "checkpoint_bc.pt",
+        )
+        print(f"wrote early BC checkpoint: {args.output / 'checkpoint_bc.pt'}")
     else:
         if init_checkpoint is None:
             raise ValueError("--bc-epochs 0 requires --init-checkpoint")

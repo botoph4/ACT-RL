@@ -507,7 +507,9 @@ def main() -> None:
                                         wrench_history,
                                         dtype=np.float32,
                                     )
-                                ).unsqueeze(0)
+                                ).unsqueeze(0).to(
+                                    next(contact_referee.parameters()).device
+                                )
                             )
                             contact_probability = float(
                                 prediction.contact_probability[0].item()
