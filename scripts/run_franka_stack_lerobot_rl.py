@@ -550,6 +550,19 @@ def main() -> None:
             key: value.detach().cpu()
             for key, value in prefix_projector.state_dict().items()
         }
+    if args.rl_iterations > 0 and args.bc_epochs > 0:
+        bc_checkpoint = dict(checkpoint)
+        bc_checkpoint["policy"] = {
+            key: value.detach().cpu()
+            for key, value in policy.state_dict().items()
+        }
+        bc_checkpoint["progress_head"] = {
+            key: value.detach().cpu()
+            for key, value in progress_head.state_dict().items()
+        }
+        bc_checkpoint_path = args.output / "checkpoint_bc.pt"
+        torch.save(bc_checkpoint, bc_checkpoint_path)
+        print(f"wrote pre-RL BC checkpoint: {bc_checkpoint_path}")
 
     if args.rl_iterations > 0:
         is_recap = args.rl_algorithm == "recap_grpo"
