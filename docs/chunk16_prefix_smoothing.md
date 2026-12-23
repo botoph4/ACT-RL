@@ -1,0 +1,58 @@
+# 16/8 ACT 分块执行、重叠融合与前缀平滑
+
+## 问题
+
+旧配置为 `chunk_size=8`、`exec_horizon=6`，每次重规划直接丢弃旧块剩余动作。
+对 40 Hz 关节目标逐关节统计后，第 5、7 关节在 chunk 边界的一阶差分分别是块内
+的 1.9 和 2.3 倍；原始示教的动作方向反转率约为 4%～5%，推理时上升到
+18%～19%。低惯量腕关节通过高增益位置伺服跟随这些目标，表现为明显晃动。
+
+## 新执行几何
+
+默认配置改为：
+
+```text
+chunk_size = 16
+exec_horizon = 8
+chunk_overlap_steps = 4
+joint_smoothing_alpha = 0.65
+```
+
+每 8 步重规划一次。旧块剩余 8 步中的前 4 步作为严格已提交前缀，后 4 步与新块
+对应位置按递增权重融合，新块第 8～15 步扩展执行队列。因此队列始终尽量维持 16
+步深度，但实际每 8 步更新一次规划。
+
+关节目标随后通过因果低通：
+
+```text
+q_smooth[t] = alpha * q_pred[t] + (1 - alpha) * q_smooth[t - 1]
+```
+
+夹爪命令不做低通，避免延迟闭合和释放接触。
+
+## Prefix conditioning 训练
+
+BC 每批动作除普通整块 L1/VAE 损失外，还随机采样长度 2～4 的已提交前缀，只对
+后缀计算动作损失。30% 样本使用当前模型的无前缀预测作为前缀，缩小训练前缀与
+推理队列之间的分布差异。
+
+前缀边界处增加关节加速度损失：
+
+```text
+a_boundary = (a[d+1] - a[d]) - (a[d-1] - a[d-2])
+```
+
+RL 的 RECAP 和 GRPO actor 更新同样对合成 prefix 路径施加该边界损失。冻结 ACT
+backbone 时仍训练 advantage embedding 和 prefix projector。
+
+实现位置：
+
+- `src/stack_chunk_controller.py`：队列、融合、因果滤波和跨边界损失；
+- `src/lerobot_stack_act.py`：prefix-conditioned ACT、BC 后缀与边界目标；
+- `src/lerobot_stack_eval.py`：部署同构的确定性评估控制器；
+- `scripts/view_franka_stack_lerobot_rl.py`：MuJoCo 推理窗口使用同一控制器。
+
+训练可通过 `--prefix-conditioning`、`--prefix-max-length`、
+`--chunk-overlap-steps`、`--joint-smoothing-alpha` 和
+`--boundary-smoothness-weight` 调整。旧检查点继续按其自身
+`chunk_size/exec_horizon` 加载，不强制切换为 16/8。

@@ -601,7 +601,16 @@ def _optimise_bc_batch(
                 torch.rand(batch_size, device=device)
                 < float(prefix_self_probability)
             ) & active
-            predicted_prefix = actions_hat.detach()
+            # Deployment runs ACT with a zero CVAE latent.  Scheduled self
+            # prefixes must come from that same distribution rather than the
+            # action-conditioned training forward used for the ordinary BC
+            # loss above.
+            with torch.no_grad():
+                predicted_prefix = conditioned_act_mean(
+                    policy.model,
+                    batch,
+                    prefix_projector,
+                )
             positions = torch.arange(steps, device=device).unsqueeze(0)
             prefix_mask = (
                 (positions < prefix_len.unsqueeze(1))
