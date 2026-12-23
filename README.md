@@ -75,6 +75,10 @@ uv run --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
 当前脚本示教每局都执行完整的绿→红→蓝堆叠；随机槽位与抖动配置下实测 20/20 成功，
 且抓取/放置全过程保持法兰竖直向下。LeRobot 0.7 腕部相机数据集与 ACT-RL 训练：
 
+LeRobot 腕部相机 stack 路线现默认使用 `chunk_size=16`、`exec_horizon=8`，并在
+推理端启用 4 步重叠融合、已提交 prefix conditioning 和关节因果低通。设计、训练
+目标和开关见 [16/8 分块与前缀平滑](docs/chunk16_prefix_smoothing.md)。
+
 ```bash
 # 1. 采集完整示教（40 Hz，关节角 + 腕部相机 + progress）
 OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
