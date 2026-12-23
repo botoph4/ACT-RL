@@ -143,3 +143,24 @@ uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 \
 
 两个裁判员也位于 ACT checkpoint 同目录，因此上述两条
 `--*-referee-checkpoint` 参数可以省略，viewer 会自动加载。
+
+## 在接触特征上继续 GRPO
+
+RL 向量环境维护每个 worker 的 16 帧 wrench 历史，在每个 40 Hz 步更新；
+`observe_batch()` 在线运行冻结 contact referee，把两个阈值化特征追加到
+`observation.state`。GRPO 的 snapshot/restore 同时保存和恢复 wrench 历史，
+确保组内候选从完全相同的观测与力序列分支。
+
+从 100% BC checkpoint 继续 24 轮保守 GRPO（冻结 ACT 主干、最大动作偏差
+0.003、行为约束权重 2、jerk/边界平滑约束 2）：
+
+| 检查点 | 成功率 | 平均步数 | joint jerk | 关节加速度 |
+| --- | ---: | ---: | ---: | ---: |
+| iteration 0 / BC | **100%** | **814.3** | **0.00439** | **12.30** |
+| 最终 iteration 24 | 96.88% | 824.8 | 0.00445 | 12.38 |
+| single-pass actor | 96.88% | 825.8 | 0.00432 | 12.06 |
+
+中途保持 100% 的候选在步数或平滑指标上未超过 BC，因此选择分数自动保留
+iteration 0。结论：RL 链路已经完整接入接触裁判员特征，但当前任务上 BC
+已接近饱和，这组 GRPO 超参数没有产生优于 BC 的策略，最终应继续使用
+`act_bc_chunk16_prefix/checkpoint_bc.pt`。
