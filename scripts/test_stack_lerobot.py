@@ -47,6 +47,7 @@ from src.lerobot_stack_act import (
     PROGRESS_KEY,
     THIRD_PERSON_IMAGE_KEY,
     LeRobotWristChunkActor,
+    StackDatasetArrays,
     StackProgressHead,
     WristProgressHead,
     _make_bc_batch,
@@ -55,6 +56,7 @@ from src.lerobot_stack_act import (
     load_stack_dataset,
     make_reference_mean,
     raw_obs_to_policy_batch,
+    train_bc,
     train_progress_head,
 )
 from src.stack_recap_grpo import StackRecapGRPOTrainer
@@ -971,6 +973,30 @@ def test_bc_prefix_conditioning_gradient() -> None:
     assert all(np.isfinite(value) for value in losses)
     assert prefix_projector.weight.grad is not None
     assert torch.isfinite(prefix_projector.weight.grad).all()
+
+    empty = StackDatasetArrays(
+        states=torch.empty(0, 8),
+        env_states=torch.empty(0, 19),
+        images=torch.empty(0, 3, 32, 32, dtype=torch.uint8),
+        progress=torch.empty(0, 1),
+        actions=torch.empty(0, 16, 8),
+        chunk_indices=torch.empty(0, 16, dtype=torch.long),
+        chunk_mask=torch.empty(0, 16, dtype=torch.bool),
+        episode_lengths=[],
+        fps=40,
+        image_size=32,
+        episode_count=0,
+        third_person_images=None,
+    )
+    train_bc(
+        policy,
+        empty,
+        epochs=0,
+        prefix_projector=prefix_projector,
+        prefix_max_len=4,
+        prefix_probability=1.0,
+        boundary_weight=2.0,
+    )
 
 
 def main() -> None:

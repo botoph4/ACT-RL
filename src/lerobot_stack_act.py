@@ -710,7 +710,12 @@ def train_bc(
     """Behavior-clone ACT, emphasizing grasp/release alignment chunks."""
     parameters = list(policy.get_optim_params())
     if prefix_projector is not None:
-        parameters.extend(prefix_projector.parameters())
+        parameters.append(
+            {
+                "params": list(prefix_projector.parameters()),
+                "lr": float(learning_rate),
+            }
+        )
     optimizer = torch.optim.AdamW(
         parameters,
         lr=learning_rate,
