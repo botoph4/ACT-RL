@@ -60,6 +60,11 @@ from src.lerobot_stack_act import (
     train_progress_head,
 )
 from src.stack_recap_grpo import StackRecapGRPOTrainer
+from src.stack_referee import (
+    SequentialRefereeGate,
+    VisualReferee,
+    progress_to_stage,
+)
 from src.stack_chunk_controller import (
     ChunkExecutionConfig,
     ChunkedActionController,
@@ -965,6 +970,48 @@ def test_ordered_task_progress() -> None:
     assert not env.stacked()
 
 
+def test_visual_referee_and_sequential_gate() -> None:
+    torch.manual_seed(0)
+    referee = VisualReferee().eval()
+    wrist = torch.rand(1, 3, 32, 32)
+    third = torch.rand(1, 3, 32, 32)
+    raw_a = {
+        IMAGE_KEY: wrist,
+        THIRD_PERSON_IMAGE_KEY: third,
+        OBS_STATE: torch.zeros(1, 8),
+        OBS_ENV_STATE: torch.zeros(1, 7),
+        PROGRESS_KEY: torch.tensor([[0.0]]),
+    }
+    raw_b = dict(raw_a)
+    raw_b[OBS_STATE] = torch.rand(1, 8)
+    raw_b[OBS_ENV_STATE] = torch.rand(1, 7)
+    raw_b[PROGRESS_KEY] = torch.tensor([[1.0]])
+    with torch.no_grad():
+        assert torch.allclose(referee(raw_a), referee(raw_b))
+    prediction = referee.predict(raw_a)
+    assert prediction.probabilities.shape == (1, 4)
+    assert prediction.stage.shape == (1,)
+
+    labels = progress_to_stage(torch.tensor([0.0, 0.3, 0.6, 1.0]))
+    assert labels.tolist() == [0, 1, 2, 3]
+
+    gate = SequentialRefereeGate(
+        confirm_updates=2,
+        completion_threshold=0.9,
+    )
+    assert gate.update(1).stage == 0
+    assert gate.update(1).stage == 1
+    # Blue cannot be accepted before the red stage was confirmed.
+    assert gate.update(3).stage == 1
+    assert gate.update(2).stage == 1
+    assert gate.update(2).stage == 2
+    assert gate.update(3, completion_probability=0.8).stage == 2
+    assert gate.update(3, completion_probability=0.95).stage == 2
+    final = gate.update(3, completion_probability=0.95)
+    assert final.stage == 3 and final.complete
+    assert final.score == 1.0
+
+
 def test_bc_prefix_conditioning_gradient() -> None:
     policy = ACTPolicy(
         build_stack_act_config(
@@ -1062,6 +1109,8 @@ def main() -> None:
     print("PASS 16/8 chunk queue / overlap blend / causal filter / boundary loss")
     test_ordered_task_progress()
     print("PASS task progress requires ordered green -> red -> blue stacking")
+    test_visual_referee_and_sequential_gate()
+    print("PASS image-only referee / ordered confidence gate")
     test_bc_prefix_conditioning_gradient()
     print("PASS BC committed-prefix / self-prefix / boundary objective")
     test_viewer_overlay_layout()

@@ -59,6 +59,10 @@ from src.stack_chunk_controller import (
     ChunkExecutionConfig,
     ChunkedActionController,
 )
+from src.stack_referee import (
+    SequentialRefereeGate,
+    load_visual_referee,
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -117,6 +121,30 @@ def parse_args() -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="override committed-prefix conditioning",
+    )
+    parser.add_argument(
+        "--referee-checkpoint",
+        type=Path,
+        default=None,
+        help="vision-only ordered-stage referee; defaults to sibling referee.pt",
+    )
+    parser.add_argument(
+        "--referee-threshold",
+        type=float,
+        default=0.9,
+        help="minimum stage-1.0 probability before completion can confirm",
+    )
+    parser.add_argument(
+        "--referee-confirm-updates",
+        type=int,
+        default=3,
+        help="consecutive ordered-stage updates required for each transition",
+    )
+    parser.add_argument(
+        "--stop-on-referee",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="stop ACT inference when the referee confirms stage 1.0",
     )
     return parser.parse_args()
 
@@ -297,6 +325,21 @@ def main() -> None:
         if args.prefix_conditioning is not None
         else bool(bundle.get("prefix_conditioning", False))
     )
+    referee_checkpoint = args.referee_checkpoint
+    if referee_checkpoint is None:
+        sibling_referee = args.checkpoint.parent / "referee.pt"
+        if sibling_referee.exists():
+            referee_checkpoint = sibling_referee
+    referee = None
+    if referee_checkpoint is not None:
+        referee, referee_config = load_visual_referee(
+            referee_checkpoint,
+            device=device,
+        )
+        print(
+            f"loaded visual referee: {referee_checkpoint} "
+            f"(labels={referee_config.get('labels_source', 'unknown')})"
+        )
 
     def conditioned_mean(
         policy_batch,
@@ -395,10 +438,19 @@ def main() -> None:
                 ),
                 initial_action=obs[:ROBOT_STATE_DIM],
             )
+            referee_gate = (
+                SequentialRefereeGate(
+                    confirm_updates=args.referee_confirm_updates,
+                    completion_threshold=args.referee_threshold,
+                )
+                if referee is not None
+                else None
+            )
+            referee_stopped = False
             predicted_progress = 0.0
             started = time.perf_counter()
             try:
-                while not done and steps < cfg.max_steps:
+                while steps < cfg.max_steps and (referee is not None or not done):
                     if controller.needs_prediction:
                         rgb = wrist_renderer.render(env.data)
                         image = (
@@ -430,13 +482,27 @@ def main() -> None:
                             key: value.to(device)
                             for key, value in raw_obs.items()
                         }
-                        predicted_progress = float(
-                            bundle["progress_head"](head_obs).item()
-                        )
+                        if referee is not None:
+                            assert referee_gate is not None
+                            referee_prediction = referee.predict(head_obs)
+                            gate_state = referee_gate.update(
+                                referee_prediction
+                            )
+                            predicted_progress = gate_state.score
+                            if args.stop_on_referee and gate_state.complete:
+                                referee_stopped = True
+                                break
+                        else:
+                            predicted_progress = float(
+                                bundle["progress_head"](head_obs).item()
+                            )
                         raw_obs[PROGRESS_KEY] = torch.tensor(
                             [[
                                 predicted_progress
-                                if bundle["visual_progress_condition"]
+                                if (
+                                    referee is not None
+                                    or bundle["visual_progress_condition"]
+                                )
                                 else env.progress()
                             ]],
                             dtype=torch.float32,
@@ -506,11 +572,21 @@ def main() -> None:
                     third_person_view_renderer.close()
 
             ok = env.success()
-            total_success += int(ok)
+            referee_ok = bool(
+                referee_gate is not None and referee_gate.complete
+            )
+            reported_ok = (
+                referee_ok
+                if referee is not None and args.stop_on_referee
+                else ok
+            )
+            total_success += int(reported_ok)
             elapsed = time.perf_counter() - started
             print(
-                f"episode {episode + 1}: success={ok} progress={env.progress():.2f} "
-                f"steps={steps} elapsed={elapsed:.2f}s"
+                f"episode {episode + 1}: referee_success={referee_ok} "
+                f"ground_truth_success={ok} progress={env.progress():.2f} "
+                f"steps={steps} referee_stopped={referee_stopped} "
+                f"elapsed={elapsed:.2f}s"
             )
             if not args.headless and viewer is not None:
                 sync_viewer(
@@ -523,7 +599,7 @@ def main() -> None:
                     predicted_progress=predicted_progress,
                     wrist_renderer=None,
                     third_person_renderer=None,
-                    success=ok,
+                    success=reported_ok,
                 )
                 time.sleep(0.3)
     except KeyboardInterrupt:

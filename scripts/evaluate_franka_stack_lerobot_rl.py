@@ -31,6 +31,7 @@ if str(ROOT) not in sys.path:
 
 from src.franka_stack_env import StackConfig
 from src.lerobot_stack_eval import evaluate_policy, load_stack_checkpoint
+from src.stack_referee import load_visual_referee
 
 
 def parse_args() -> argparse.Namespace:
@@ -71,6 +72,19 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="override committed-prefix conditioning",
     )
+    parser.add_argument(
+        "--referee-checkpoint",
+        type=Path,
+        default=None,
+        help="vision-only referee; defaults to sibling referee.pt when present",
+    )
+    parser.add_argument("--referee-threshold", type=float, default=0.9)
+    parser.add_argument("--referee-confirm-updates", type=int, default=3)
+    parser.add_argument(
+        "--stop-on-referee",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
     parser.add_argument("--device", default="auto", choices=["auto", "cpu", "mps", "cuda"])
     parser.add_argument("--randomize", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument(
@@ -108,6 +122,18 @@ def main() -> None:
     print(f"device: {device}")
 
     bundle = load_stack_checkpoint(args.checkpoint, device=device)
+    referee_checkpoint = args.referee_checkpoint
+    if referee_checkpoint is None:
+        sibling_referee = args.checkpoint.parent / "referee.pt"
+        if sibling_referee.exists():
+            referee_checkpoint = sibling_referee
+    referee = None
+    if referee_checkpoint is not None:
+        referee, _ = load_visual_referee(
+            referee_checkpoint,
+            device=device,
+        )
+        print(f"loaded visual referee: {referee_checkpoint}")
     actor = bundle["actor"]
     deployment_class = bundle.get("deployment_advantage_class")
 
@@ -194,6 +220,10 @@ def main() -> None:
             overlap_steps=overlap_steps,
             joint_smoothing_alpha=smoothing_alpha,
             prefix_conditioning=prefix_conditioning,
+            referee=referee,
+            referee_stop_threshold=args.referee_threshold,
+            referee_confirm_updates=args.referee_confirm_updates,
+            stop_on_referee=bool(args.stop_on_referee),
             use_third_person=bundle["use_third_person"],
             visual_progress_condition=bundle[
                 "visual_progress_condition"

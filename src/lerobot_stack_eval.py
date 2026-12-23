@@ -39,6 +39,7 @@ from .stack_chunk_controller import (
     ChunkExecutionConfig,
     ChunkedActionController,
 )
+from .stack_referee import SequentialRefereeGate
 
 
 @torch.inference_mode()
@@ -60,6 +61,10 @@ def evaluate_policy(
     condition_on_progress: bool = False,
     use_third_person: bool = False,
     visual_progress_condition: bool = False,
+    referee=None,
+    referee_stop_threshold: float = 0.9,
+    referee_confirm_updates: int = 3,
+    stop_on_referee: bool = False,
 ) -> dict[str, float]:
     """Run deterministic chunked inference and collect task/smoothness metrics."""
     if n_episodes < 1:
@@ -93,6 +98,9 @@ def evaluate_policy(
     aligned_grasps = 0
     wall_time_total = 0.0
     steps_total = 0
+    referee_stops = 0
+    referee_stop_steps: list[int] = []
+    referee_true_successes = 0
 
     for i in range(n_episodes):
         # A fresh renderer per episode prevents MuJoCo's internal offscreen
@@ -113,6 +121,15 @@ def evaluate_policy(
             qvel_sum = qacc_sum = max_qvel = 0.0
             progress_sum = 0.0
             progress_count = 0
+            referee_gate = (
+                SequentialRefereeGate(
+                    confirm_updates=referee_confirm_updates,
+                    completion_threshold=referee_stop_threshold,
+                )
+                if referee is not None
+                else None
+            )
+            stopped_by_referee = False
             ensembler = (
                 ACTTemporalEnsembler(
                     float(temporal_ensemble_coeff),
@@ -137,7 +154,9 @@ def evaluate_policy(
             n_steps_per_prediction = 1 if ensembler is not None else n_exec
             started = time.perf_counter()
 
-            while not done and steps < config.max_steps:
+            while steps < config.max_steps and (
+                referee is not None or not done
+            ):
                 rgb = renderer.render(env.data)
                 image = torch.from_numpy(rgb.transpose(2, 0, 1)).float().unsqueeze(0) / 255.0
                 raw_obs = {
@@ -158,10 +177,19 @@ def evaluate_policy(
                 head_obs = {
                     key: value.to(device) for key, value in raw_obs.items()
                 }
-                pred_progress = float(progress_head(head_obs).item())
+                if referee is not None:
+                    assert referee_gate is not None
+                    referee_prediction = referee.predict(head_obs)
+                    gate_state = referee_gate.update(referee_prediction)
+                    pred_progress = gate_state.score
+                    if stop_on_referee and gate_state.complete:
+                        stopped_by_referee = True
+                        break
+                else:
+                    pred_progress = float(progress_head(head_obs).item())
                 progress_for_policy = (
                     pred_progress
-                    if visual_progress_condition
+                    if referee is not None or visual_progress_condition
                     else float(env.progress())
                 )
                 raw_obs[PROGRESS_KEY] = torch.tensor(
@@ -207,7 +235,9 @@ def evaluate_policy(
                 progress_count += 1
 
                 for k in range(n_steps_per_prediction):
-                    if done or steps >= config.max_steps:
+                    if steps >= config.max_steps or (
+                        referee is None and done
+                    ):
                         break
                     action = (
                         chunk_raw[k]
@@ -237,6 +267,11 @@ def evaluate_policy(
             steps_total += steps
             ok = env.success()
             successes += int(ok)
+            if referee is not None:
+                referee_stops += int(stopped_by_referee)
+                if stopped_by_referee:
+                    referee_stop_steps.append(steps)
+                    referee_true_successes += int(ok)
             steps_all.append(steps)
             if ok:
                 success_steps.append(steps)
@@ -256,7 +291,7 @@ def evaluate_policy(
             if third_person_renderer is not None:
                 third_person_renderer.close()
 
-    return {
+    result = {
         "success_rate": successes / n_episodes,
         "mean_steps": float(np.mean(steps_all)),
         "mean_success_steps": float(np.mean(success_steps)) if success_steps else float("nan"),
@@ -286,6 +321,23 @@ def evaluate_policy(
         "wall_steps_per_second": steps_total / max(1e-6, wall_time_total),
         "wall_time_s": wall_time_total,
     }
+    if referee is not None:
+        result.update(
+            {
+                "referee_stop_rate": referee_stops / n_episodes,
+                "referee_stop_true_success_rate": (
+                    referee_true_successes / referee_stops
+                    if referee_stops
+                    else 0.0
+                ),
+                "referee_mean_stop_steps": (
+                    float(np.mean(referee_stop_steps))
+                    if referee_stop_steps
+                    else float("nan")
+                ),
+            }
+        )
+    return result
 
 
 def selection_score(metrics: dict[str, float] | None) -> float:
