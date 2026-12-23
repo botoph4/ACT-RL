@@ -400,6 +400,9 @@ def load_stack_checkpoint(
     robot_state_dim = int(
         checkpoint_config.get("robot_state_dim", ROBOT_STATE_DIM)
     )
+    contact_observation = bool(
+        checkpoint_config.get("contact_observation", False)
+    )
     use_env_state = bool(checkpoint_config.get("use_env_state", True))
     use_vae = bool(checkpoint_config.get("use_vae", True))
     env_state_dim = int(checkpoint_config.get("env_state_dim", 16))
@@ -514,6 +517,10 @@ def load_stack_checkpoint(
         "actor": actor,
         "image_size": image_size,
         "robot_state_dim": robot_state_dim,
+        "contact_observation": contact_observation,
+        "contact_referee_window": int(
+            checkpoint_config.get("contact_referee_window", 16)
+        ),
         "env_state_dim": env_state_dim,
         "include_yaw": bool(
             checkpoint_config.get("include_yaw", env_state_dim > 16)

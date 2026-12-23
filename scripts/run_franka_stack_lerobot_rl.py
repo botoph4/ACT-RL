@@ -359,6 +359,8 @@ def main() -> None:
     )
     contact_observation = False
     contact_referee_labels = None
+    contact_referee = None
+    contact_window = 16
     if args.contact_referee_checkpoint is not None:
         if data.wrench is None or data.contact is None or data.lift_ready is None:
             raise ValueError(
@@ -375,6 +377,7 @@ def main() -> None:
             device=device,
             window=int(contact_config.get("window", 16)),
         )
+        contact_window = int(contact_config.get("window", 16))
         data.contact = (
             contact_probabilities[:, :1] >= 0.5
         ).float()
@@ -388,8 +391,11 @@ def main() -> None:
             f"{args.contact_referee_checkpoint}"
         )
     elif data.contact is not None and data.lift_ready is not None:
-        contact_observation = True
-        contact_referee_labels = "dataset labels"
+        raise ValueError(
+            "dataset contains contact/lift_ready labels; pass "
+            "--contact-referee-checkpoint so ACT training and inference use "
+            "the same two state features"
+        )
     robot_state_dim = ROBOT_STATE_DIM + (2 if contact_observation else 0)
     env_state_dim = int(data.env_states.shape[1])
     progress_use_env_state = (
@@ -531,6 +537,8 @@ def main() -> None:
         "overlap_steps": args.chunk_overlap_steps,
         "joint_smoothing_alpha": args.joint_smoothing_alpha,
         "prefix_conditioning": args.prefix_conditioning,
+        "contact_referee": contact_referee,
+        "contact_window": contact_window,
     }
 
     print("evaluating deterministic ACT baseline...")
@@ -583,6 +591,7 @@ def main() -> None:
             "robot_state_dim": robot_state_dim,
             "contact_observation": contact_observation,
             "contact_referee_labels": contact_referee_labels,
+            "contact_referee_window": contact_window,
             "action_dim": ACTION_DIM,
             "normalization": {
                 "state_finger_scale": 25.0,
