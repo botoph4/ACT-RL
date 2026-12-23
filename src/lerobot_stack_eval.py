@@ -62,8 +62,8 @@ def evaluate_policy(
     use_third_person: bool = False,
     visual_progress_condition: bool = False,
     referee=None,
-    referee_stop_threshold: float = 0.9,
-    referee_confirm_updates: int = 3,
+    referee_stop_threshold: float = 0.99,
+    referee_confirm_updates: int = 5,
     stop_on_referee: bool = False,
 ) -> dict[str, float]:
     """Run deterministic chunked inference and collect task/smoothness metrics."""

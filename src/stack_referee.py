@@ -143,8 +143,8 @@ class SequentialRefereeGate:
     def __init__(
         self,
         *,
-        confirm_updates: int = 3,
-        completion_threshold: float = 0.9,
+        confirm_updates: int = 5,
+        completion_threshold: float = 0.99,
     ):
         if confirm_updates < 1:
             raise ValueError("confirm_updates must be positive")

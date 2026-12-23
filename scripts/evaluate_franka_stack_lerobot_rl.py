@@ -78,8 +78,8 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="vision-only referee; defaults to sibling referee.pt when present",
     )
-    parser.add_argument("--referee-threshold", type=float, default=0.9)
-    parser.add_argument("--referee-confirm-updates", type=int, default=3)
+    parser.add_argument("--referee-threshold", type=float, default=0.99)
+    parser.add_argument("--referee-confirm-updates", type=int, default=5)
     parser.add_argument(
         "--stop-on-referee",
         action=argparse.BooleanOptionalAction,

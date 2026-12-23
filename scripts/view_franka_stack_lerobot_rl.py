@@ -131,13 +131,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--referee-threshold",
         type=float,
-        default=0.9,
+        default=0.99,
         help="minimum stage-1.0 probability before completion can confirm",
     )
     parser.add_argument(
         "--referee-confirm-updates",
         type=int,
-        default=3,
+        default=5,
         help="consecutive ordered-stage updates required for each transition",
     )
     parser.add_argument(

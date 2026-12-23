@@ -32,7 +32,8 @@ score = p0 * 0 + p1 * 0.3 + p2 * 0.6 + p3 * 1.0
 - 最后一级还要求 `p(stage=3) >= referee_threshold`；
 - 确认 1.0 后停止调用 ACT policy，不再生成新的动作 chunk。
 
-默认值是 3 次连续更新和完成概率阈值 0.9。门控状态每个 episode 独立重置。
+当前首版数据标签引导模型使用 5 次连续更新和完成概率阈值 0.99。门控状态每个
+episode 独立重置。
 
 ## 标签
 
@@ -81,6 +82,26 @@ mjpython scripts/view_franka_stack_lerobot_rl.py \
   --checkpoint /path/to/checkpoint_bc.pt \
   --policy act \
   --referee-checkpoint /path/to/referee.pt \
-  --referee-threshold 0.9 \
-  --referee-confirm-updates 3
+  --referee-threshold 0.99 \
+  --referee-confirm-updates 5
 ```
+
+## 首版闭环结果与信息边界
+
+首版使用数据集中已有的仿真 `observation.progress` 标签训练
+（`human_labels=false`），不是人工重标版本。500 条训练数据上裁判员
+accuracy 为 99.984%，balanced accuracy 为 99.987%，完成阶段 37,668 帧全部
+召回。
+
+在 seed 7000–7031 的纯 BC 未见 rollout 上：
+
+| 阈值 / 连续更新 | 停止率 | 停止时真实成功 | 最终成功率 |
+| --- | ---: | ---: | ---: |
+| 0.90 / 3 | 90.63% | 31.03% | 28.13% |
+| 0.97 / 5 | 90.63% | **100%** | **90.63%** |
+| 0.99 / 5 | 90.63% | **100%** | **90.63%** |
+
+宽松门控会产生大量误停，因此默认采用 0.99 / 5。该版本没有把未完成状态误停为
+成功，但仍有 3/32 个成功场景没有触发停止。要用于真机，需要用真实双视角数据
+人工标注四阶段，并加入接近完成、对齐错误、错误顺序和接近目标但未稳定放置等
+负样本；更新标签后只重训 referee。

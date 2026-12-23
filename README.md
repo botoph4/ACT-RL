@@ -78,6 +78,9 @@ uv run --project /Users/xingchenli/Documents/dev/lerobot-v0.7 --with mujoco \
 LeRobot 腕部相机 stack 路线现默认使用 `chunk_size=16`、`exec_horizon=8`，并在
 推理端启用 4 步重叠融合、已提交 prefix conditioning 和关节因果低通。设计、训练
 目标和开关见 [16/8 分块与前缀平滑](docs/chunk16_prefix_smoothing.md)。
+任务完成判定可由独立双相机裁判员完成，输入不包含机器人或仿真状态，达到有序
+`1.0` 阶段后停止 policy 推理；标签格式和接入方式见
+[纯视觉任务裁判员](docs/visual_referee.md)。
 
 ```bash
 # 1. 采集完整示教（40 Hz，关节角 + 腕部相机 + progress）
