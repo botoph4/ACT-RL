@@ -623,20 +623,21 @@ class FrankaStackEnv:
         return self._stack_steps >= self.cfg.stack_persist_steps
 
     def progress(self) -> float:
+        """Ordered task completion: green, then red on green, then blue on red."""
         green_placed = (
             self.cube_on_table("green_box")
             and np.linalg.norm(self.cube_pos("green_box")[:2] - np.asarray(self.cfg.stack_xy))
             < self.cfg.stack_xy_tol
         )
+        if not green_placed:
+            return 0.0
         red_stacked = self.cube_stacked_on("red_box", "green_box")
-        blue_stacked = self.cube_stacked_on("blue_box", "red_box")
-        if blue_stacked:
-            return 1.0
-        if red_stacked:
-            return 0.6
-        if green_placed:
+        if not red_stacked:
             return 0.3
-        return 0.0
+        blue_stacked = self.cube_stacked_on("blue_box", "red_box")
+        if not blue_stacked:
+            return 0.6
+        return 1.0
 
     def step(self, action: np.ndarray) -> tuple[np.ndarray, float, bool, dict]:
         a = np.asarray(action, dtype=np.float32)

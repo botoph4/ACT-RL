@@ -921,6 +921,50 @@ def test_chunk_controller_and_boundary_loss() -> None:
     assert float(loss) > 0.0
 
 
+def test_ordered_task_progress() -> None:
+    env = FrankaStackEnv(StackConfig(randomize=False), seed=0)
+    env.reset(seed=0)
+    state = {
+        "green": False,
+        "pairs": set(),
+    }
+    target = np.asarray(
+        [*env.cfg.stack_xy, env.cfg.block_half[2]],
+        dtype=np.float64,
+    )
+    env.cube_on_table = lambda name: bool(
+        name == "green_box" and state["green"]
+    )
+    env.cube_pos = lambda name: target.copy()
+    env.cube_stacked_on = lambda name, below: (name, below) in state["pairs"]
+
+    assert env.progress() == 0.0
+
+    state["green"] = True
+    assert env.progress() == 0.3
+
+    # Blue on red is not task progress until red is correctly on green.
+    state["pairs"] = {("blue_box", "red_box")}
+    assert env.progress() == 0.3
+    assert not env.stacked()
+
+    state["pairs"] = {("red_box", "green_box")}
+    assert env.progress() == 0.6
+    assert not env.stacked()
+
+    state["pairs"] = {
+        ("red_box", "green_box"),
+        ("blue_box", "red_box"),
+    }
+    assert env.progress() == 1.0
+    assert env.stacked()
+
+    # A full-looking upper stack is still 0 when the base green block moved.
+    state["green"] = False
+    assert env.progress() == 0.0
+    assert not env.stacked()
+
+
 def test_bc_prefix_conditioning_gradient() -> None:
     policy = ACTPolicy(
         build_stack_act_config(
@@ -1016,6 +1060,8 @@ def main() -> None:
     print("PASS ACT-RL actor forward / backward")
     test_chunk_controller_and_boundary_loss()
     print("PASS 16/8 chunk queue / overlap blend / causal filter / boundary loss")
+    test_ordered_task_progress()
+    print("PASS task progress requires ordered green -> red -> blue stacking")
     test_bc_prefix_conditioning_gradient()
     print("PASS BC committed-prefix / self-prefix / boundary objective")
     test_viewer_overlay_layout()
