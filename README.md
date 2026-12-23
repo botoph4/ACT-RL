@@ -81,6 +81,8 @@ LeRobot 腕部相机 stack 路线现默认使用 `chunk_size=16`、`exec_horizon
 任务完成判定可由独立双相机裁判员完成，输入不包含机器人或仿真状态，达到有序
 `1.0` 阶段后停止 policy 推理；标签格式和接入方式见
 [纯视觉任务裁判员](docs/visual_referee.md)。
+带六维腕部力、contact/lift_ready 事件标签和近景第三视角的数据采集、力 TCN
+裁判员及自动抬起接入见 [六维力接触裁判员](docs/wrench_contact_referee.md)。
 
 ```bash
 # 1. 采集完整示教（40 Hz，关节角 + 腕部相机 + progress）

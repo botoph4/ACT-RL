@@ -81,3 +81,65 @@ python scripts/run_franka_stack_lerobot_rl.py \
 
 viewer 和 evaluator 会自动加载 ACT checkpoint 同目录的 `contact_referee.pt`，
 也可以用 `--contact-referee-checkpoint` 指定。
+
+## 重新采集结果
+
+新数据集为 500 条完整示教、410,282 帧、40 Hz：
+
+```text
+episodes recorded      500 / 500
+contact positive       184,640 frames
+lift_ready positive     16,359 frames
+grasp alignment        1500 / 1500
+```
+
+六维力裁判员训练 20 epochs 后：
+
+| 输出 | Precision | Recall | F1 |
+| --- | ---: | ---: | ---: |
+| contact | 0.9993 | 0.9998 | 0.9995 |
+| lift_ready | 0.9915 | 1.0000 | 0.9957 |
+
+另用未参与训练的 seed 1000–1009 重新生成 10 条示教做在线验证：
+
+```text
+contact:    precision=1.0  recall=1.0  F1=1.0
+lift_ready: precision=1.0  recall=1.0  F1=1.0
+```
+
+## 重新训练 ACT
+
+ACT 使用 10 维机器人状态：
+
+```text
+7 joint + 1 finger + predicted contact + predicted lift_ready
+```
+
+新近景双相机数据上完成 3 轮 progress head 和 6 轮 ACT BC 后：
+
+- 选择集 seed 1000–1031：100%，817.2 步；
+- 未见集 seed 7000–7031：**100%**，870.8 步；
+- joint command jerk：0.00435；
+- 实际关节加速度 RMS：12.07 rad/s²；
+- 对齐抓取率：100%；视觉裁判员停止时真实成功率 100%。
+
+在首次闭环检查中，contact 与 lift_ready 同时触发后，三次抓取的末端 z 在随后
+20 帧内分别上升 0.114、0.111、0.131 m，确认 ACT 会自动进入上抬动作。
+
+### 当前本地 MuJoCo 指令
+
+```bash
+cd /Users/xingchenli/Documents/dev/ACT-RL
+
+OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
+uv run --offline --project /Users/xingchenli/Documents/dev/lerobot-v0.7 \
+  --with mujoco mjpython scripts/view_franka_stack_lerobot_rl.py \
+  --checkpoint results/franka/stack_force_close_500/act_bc_chunk16_prefix/checkpoint_bc.pt \
+  --policy act --episodes 10 --device cpu \
+  --referee-checkpoint results/franka/stack_force_close_500/act_bc_chunk16_prefix/referee.pt \
+  --contact-referee-checkpoint results/franka/stack_force_close_500/act_bc_chunk16_prefix/contact_referee.pt \
+  --referee-threshold 0.99 --referee-confirm-updates 5 --stop-on-referee
+```
+
+两个裁判员也位于 ACT checkpoint 同目录，因此上述两条
+`--*-referee-checkpoint` 参数可以省略，viewer 会自动加载。
