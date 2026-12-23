@@ -55,6 +55,7 @@ from src.lerobot_stack_act import (
     evaluate_progress_head,
     load_stack_dataset,
     make_reference_mean,
+    scale_actions,
     train_bc,
     train_progress_head,
 )
@@ -151,6 +152,39 @@ def parse_args() -> argparse.Namespace:
         default=1.0,
         help="scale all camera augmentation limits; 1.0 is the default range",
     )
+    parser.add_argument(
+        "--prefix-conditioning",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="train and deploy committed-action prefix conditioning",
+    )
+    parser.add_argument(
+        "--prefix-max-length",
+        type=int,
+        default=None,
+        help="maximum prefix length sampled during BC (default: exec-overlap)",
+    )
+    parser.add_argument("--prefix-self-probability", type=float, default=0.3)
+    parser.add_argument("--bc-prefix-weight", type=float, default=1.0)
+    parser.add_argument("--bc-boundary-weight", type=float, default=2.0)
+    parser.add_argument(
+        "--chunk-overlap-steps",
+        type=int,
+        default=4,
+        help="old/new actions blended at each replan boundary",
+    )
+    parser.add_argument(
+        "--joint-smoothing-alpha",
+        type=float,
+        default=0.65,
+        help="causal joint target filter; 1 disables filtering",
+    )
+    parser.add_argument(
+        "--boundary-smoothness-weight",
+        type=float,
+        default=2.0,
+        help="RL penalty on acceleration across a committed prefix",
+    )
 
     parser.add_argument("--bc-epochs", type=int, default=30)
     parser.add_argument("--bc-batch", type=int, default=32)
@@ -168,6 +202,12 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=None,
         help="load policy/progress weights from a previous checkpoint before training",
+    )
+    parser.add_argument(
+        "--init-progress-only",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="load progress_head from --init-checkpoint but train a new policy",
     )
     parser.add_argument(
         "--init-actor-checkpoint",
@@ -269,6 +309,16 @@ def main() -> None:
     args = parse_args()
     if args.horizon is None:
         args.horizon = 160 if args.grasp_mode == "contact" else 40
+    if args.prefix_max_length is None:
+        args.prefix_max_length = max(0, EXEC - args.chunk_overlap_steps)
+    if not 0 <= args.chunk_overlap_steps <= EXEC:
+        raise ValueError(
+            "--chunk-overlap-steps must be in [0, EXEC]"
+        )
+    if not 0.0 < args.joint_smoothing_alpha <= 1.0:
+        raise ValueError(
+            "--joint-smoothing-alpha must be in (0, 1]"
+        )
     if args.actor_smoothness_weight is None:
         args.actor_smoothness_weight = (
             0.5 if args.grasp_mode == "contact" else 0.0
@@ -321,11 +371,45 @@ def main() -> None:
         learning_rate=args.bc_lr,
     )
     policy = ACTPolicy(policy_config).to(device)
+    prefix_projector = None
+    if args.prefix_conditioning:
+        prefix_projector = torch.nn.Linear(
+            ACTION_DIM,
+            int(policy.model.config.dim_model),
+        ).to(device)
     init_checkpoint = None
     if args.init_checkpoint is not None:
         init_checkpoint = torch.load(args.init_checkpoint, map_location=device)
-        policy.load_state_dict(init_checkpoint["policy"])
-        print(f"loaded initial ACT weights from {args.init_checkpoint}")
+        if args.init_progress_only:
+            print(
+                f"kept progress weights from {args.init_checkpoint}; "
+                "policy will be trained from fresh initialization"
+            )
+        else:
+            policy.load_state_dict(init_checkpoint["policy"])
+            if (
+                prefix_projector is not None
+                and "prefix_projector" in init_checkpoint
+            ):
+                prefix_projector.load_state_dict(
+                    init_checkpoint["prefix_projector"]
+                )
+            print(f"loaded initial ACT weights from {args.init_checkpoint}")
+
+    if (
+        args.prefix_conditioning
+        and args.bc_epochs == 0
+        and (
+            init_checkpoint is None
+            or "prefix_projector" not in init_checkpoint
+        )
+    ):
+        print(
+            "disabling prefix conditioning: the initialization checkpoint "
+            "has no trained prefix_projector"
+        )
+        prefix_projector = None
+        args.prefix_conditioning = False
 
     if args.progress_epochs > 0:
         print("training supervised 0-1 progress head...")
@@ -371,15 +455,38 @@ def main() -> None:
                 progress_head if visual_progress_condition else None
             ),
             use_predicted_progress=visual_progress_condition,
+            prefix_projector=prefix_projector,
+            prefix_max_len=args.prefix_max_length,
+            prefix_probability=1.0 if args.prefix_conditioning else 0.0,
+            prefix_self_probability=args.prefix_self_probability,
+            prefix_weight=args.bc_prefix_weight,
+            boundary_weight=args.bc_boundary_weight,
         )
         print(f"BC finished in {time.time() - started:.1f}s")
     else:
         if init_checkpoint is None:
             raise ValueError("--bc-epochs 0 requires --init-checkpoint")
-        bc_history = {"l1": [], "kl": []}
+        bc_history = {
+            "l1": [],
+            "kl": [],
+            "raw_l1": [],
+            "prefix_l1": [],
+            "boundary_acc": [],
+        }
 
-    reference_mean = make_reference_mean(policy, device=device)
+    reference_mean = make_reference_mean(
+        policy,
+        device=device,
+        prefix_projector=prefix_projector,
+    )
     eval_cfg = rl_config_from_args(args, env_state_dim=env_state_dim)
+    eval_runtime = {
+        "chunk_size": CHUNK,
+        "exec_steps": EXEC,
+        "overlap_steps": args.chunk_overlap_steps,
+        "joint_smoothing_alpha": args.joint_smoothing_alpha,
+        "prefix_conditioning": args.prefix_conditioning,
+    }
 
     print("evaluating deterministic ACT baseline...")
     baseline = evaluate_policy(
@@ -393,6 +500,7 @@ def main() -> None:
         condition_on_progress=args.condition_on_progress,
         use_third_person=args.use_third_person,
         visual_progress_condition=visual_progress_condition,
+        **eval_runtime,
     )
     print("baseline ACT:", baseline)
 
@@ -423,6 +531,10 @@ def main() -> None:
             ),
             "chunk_size": CHUNK,
             "exec_horizon": EXEC,
+            "chunk_overlap_steps": args.chunk_overlap_steps,
+            "joint_smoothing_alpha": args.joint_smoothing_alpha,
+            "prefix_conditioning": args.prefix_conditioning,
+            "prefix_max_length": args.prefix_max_length,
             "robot_state_dim": ROBOT_STATE_DIM,
             "action_dim": ACTION_DIM,
             "normalization": {
@@ -433,6 +545,11 @@ def main() -> None:
             },
         },
     }
+    if prefix_projector is not None:
+        checkpoint["prefix_projector"] = {
+            key: value.detach().cpu()
+            for key, value in prefix_projector.state_dict().items()
+        }
 
     if args.rl_iterations > 0:
         is_recap = args.rl_algorithm == "recap_grpo"
@@ -447,10 +564,15 @@ def main() -> None:
             num_advantage_classes=3 if is_recap else 0,
             condition_on_progress=args.condition_on_progress,
         )
+        loaded_prefix_from_actor = False
         if args.init_actor_checkpoint is not None:
             previous = torch.load(args.init_actor_checkpoint, map_location=device)
             if "actor" not in previous:
                 raise ValueError(f"No actor state in {args.init_actor_checkpoint}")
+            loaded_prefix_from_actor = any(
+                key.startswith("model.prefix_proj.")
+                for key in previous["actor"]
+            )
             loaded = actor.load_state_dict(previous["actor"], strict=False)
             incompatible_missing = [
                 key
@@ -474,6 +596,10 @@ def main() -> None:
                 )
             else:
                 print(f"continued RL actor from {args.init_actor_checkpoint}")
+        if prefix_projector is not None and not loaded_prefix_from_actor:
+            actor.model.prefix_proj.load_state_dict(
+                prefix_projector.state_dict()
+            )
 
         if args.freeze_actor_backbone:
             if not is_recap:
@@ -482,16 +608,28 @@ def main() -> None:
                 )
             actor.set_trainable_scope(freeze_backbone=True)
             print(
-                "froze ACT backbone; only advantage embedding remains trainable"
+                "froze ACT backbone; advantage embedding and prefix projector "
+                "remain trainable"
             )
 
-        def actor_eval_mean(policy_batch):
+        def actor_eval_mean(
+            policy_batch,
+            *,
+            prefix=None,
+            prefix_len=0,
+        ):
             if is_recap:
                 return actor.mean(
                     policy_batch,
+                    prefix=prefix,
+                    prefix_len=prefix_len,
                     advantage_class=actor.positive_advantage_class,
                 )
-            return actor.mean(policy_batch)
+            return actor.mean(
+                policy_batch,
+                prefix=prefix,
+                prefix_len=prefix_len,
+            )
 
         train_env = FrankaStackWristVectorEnv(
             n_envs=args.n_envs,
@@ -512,6 +650,12 @@ def main() -> None:
                 value_lr=args.critic_lr,
                 behavior_loss_weight=args.behavior_weight,
                 smoothness_loss_weight=args.actor_smoothness_weight,
+                boundary_smoothness_weight=(
+                    args.boundary_smoothness_weight
+                    if args.prefix_conditioning
+                    else 0.0
+                ),
+                boundary_prefix_steps=args.prefix_max_length,
                 replay_capacity=args.replay_capacity,
                 condition_on_progress=args.condition_on_progress,
                 progress_head=progress_head,
@@ -541,6 +685,12 @@ def main() -> None:
                 behavior_penalty=args.behavior_penalty,
                 behavior_loss_weight=args.behavior_weight,
                 smoothness_loss_weight=args.actor_smoothness_weight,
+                boundary_smoothness_weight=(
+                    args.boundary_smoothness_weight
+                    if args.prefix_conditioning
+                    else 0.0
+                ),
+                boundary_prefix_steps=args.prefix_max_length,
                 actor_lr=args.actor_lr,
                 critic_lr=args.critic_lr,
                 condition_on_progress=args.condition_on_progress,
@@ -566,6 +716,7 @@ def main() -> None:
                 condition_on_progress=args.condition_on_progress,
                 use_third_person=args.use_third_person,
                 visual_progress_condition=visual_progress_condition,
+                **eval_runtime,
             )
             print(f"initial continued actor eval: {initial_actor_eval}")
             if selection_score(initial_actor_eval) > best_score:
@@ -642,6 +793,7 @@ def main() -> None:
                         condition_on_progress=args.condition_on_progress,
                         use_third_person=args.use_third_person,
                         visual_progress_condition=visual_progress_condition,
+                        **eval_runtime,
                     )
                     print(f"interim ACT-RL eval: {interim}")
                     score = selection_score(interim)
@@ -668,6 +820,7 @@ def main() -> None:
             condition_on_progress=args.condition_on_progress,
             use_third_person=args.use_third_person,
             visual_progress_condition=visual_progress_condition,
+            **eval_runtime,
         )
         if selection_score(last_eval) > best_score:
             best_eval = last_eval
@@ -697,6 +850,7 @@ def main() -> None:
             condition_on_progress=args.condition_on_progress,
             use_third_person=args.use_third_person,
             visual_progress_condition=visual_progress_condition,
+            **eval_runtime,
         )
         print(f"single-pass ACT-RL eval: {single_pass_eval}")
         checkpoint["actor"] = actor.state_dict()
@@ -720,6 +874,8 @@ def main() -> None:
             "behavior_penalty": args.behavior_penalty,
             "behavior_weight": args.behavior_weight,
             "actor_smoothness_weight": args.actor_smoothness_weight,
+            "boundary_smoothness_weight": args.boundary_smoothness_weight,
+            "boundary_prefix_steps": args.prefix_max_length,
             "critic_warmup": args.critic_warmup,
             "recap_epochs": args.recap_epochs,
             "recap_batch": args.recap_batch,
@@ -757,8 +913,20 @@ def main() -> None:
         "bc_training": {
             "final_l1": bc_history["l1"][-1] if bc_history["l1"] else None,
             "final_kl": bc_history["kl"][-1] if bc_history["kl"] else None,
+            "final_prefix_l1": (
+                bc_history.get("prefix_l1", [None])[-1]
+                if bc_history.get("prefix_l1")
+                else None
+            ),
+            "final_boundary_acc": (
+                bc_history.get("boundary_acc", [None])[-1]
+                if bc_history.get("boundary_acc")
+                else None
+            ),
             "l1": bc_history["l1"],
             "kl": bc_history["kl"],
+            "prefix_l1": bc_history.get("prefix_l1", []),
+            "boundary_acc": bc_history.get("boundary_acc", []),
         },
         "progress_training": {
             "dataset_mae": progress_dataset_mae,

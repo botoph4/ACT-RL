@@ -51,9 +51,14 @@ from src.lerobot_stack_act import (
     ROBOT_STATE_DIM,
     THIRD_PERSON_IMAGE_KEY,
     raw_obs_to_policy_batch,
+    scale_actions,
     unscale_actions,
 )
 from src.lerobot_stack_eval import load_stack_checkpoint
+from src.stack_chunk_controller import (
+    ChunkExecutionConfig,
+    ChunkedActionController,
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -95,6 +100,24 @@ def parse_args() -> argparse.Namespace:
         help="size of the live wrist-camera overlay; 0 disables it",
     )
     parser.add_argument("--headless", action="store_true")
+    parser.add_argument(
+        "--chunk-overlap-steps",
+        type=int,
+        default=None,
+        help="override old/new action overlap length",
+    )
+    parser.add_argument(
+        "--joint-smoothing-alpha",
+        type=float,
+        default=None,
+        help="override causal joint-target filter; 1 disables filtering",
+    )
+    parser.add_argument(
+        "--prefix-conditioning",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="override committed-prefix conditioning",
+    )
     return parser.parse_args()
 
 
@@ -259,11 +282,40 @@ def main() -> None:
     bundle = load_stack_checkpoint(args.checkpoint, device=device)
     actor = bundle["actor"]
     deployment_class = bundle.get("deployment_advantage_class")
+    overlap_steps = (
+        int(args.chunk_overlap_steps)
+        if args.chunk_overlap_steps is not None
+        else int(bundle.get("chunk_overlap_steps", 4))
+    )
+    smoothing_alpha = (
+        float(args.joint_smoothing_alpha)
+        if args.joint_smoothing_alpha is not None
+        else float(bundle.get("joint_smoothing_alpha", 1.0))
+    )
+    prefix_conditioning = (
+        bool(args.prefix_conditioning)
+        if args.prefix_conditioning is not None
+        else bool(bundle.get("prefix_conditioning", False))
+    )
 
-    def conditioned_mean(policy_batch):
+    def conditioned_mean(
+        policy_batch,
+        *,
+        prefix=None,
+        prefix_len=0,
+    ):
         if deployment_class is None:
-            return actor.mean(policy_batch)
-        return actor.mean(policy_batch, advantage_class=deployment_class)
+            return actor.mean(
+                policy_batch,
+                prefix=prefix,
+                prefix_len=prefix_len,
+            )
+        return actor.mean(
+            policy_batch,
+            prefix=prefix,
+            prefix_len=prefix_len,
+            advantage_class=deployment_class,
+        )
 
     if args.policy == "act":
         mean_fn = bundle["reference_mean"]
@@ -334,13 +386,20 @@ def main() -> None:
                 else None
             )
 
-            chunk = None
-            chunk_index = exec_horizon
+            controller = ChunkedActionController(
+                ChunkExecutionConfig(
+                    chunk_size=int(bundle["chunk_size"]),
+                    exec_horizon=exec_horizon,
+                    overlap_steps=overlap_steps,
+                    joint_smoothing_alpha=smoothing_alpha,
+                ),
+                initial_action=obs[:ROBOT_STATE_DIM],
+            )
             predicted_progress = 0.0
             started = time.perf_counter()
             try:
                 while not done and steps < cfg.max_steps:
-                    if chunk is None or chunk_index >= exec_horizon:
+                    if controller.needs_prediction:
                         rgb = wrist_renderer.render(env.data)
                         image = (
                             torch.from_numpy(rgb.transpose(2, 0, 1)).float().unsqueeze(0)
@@ -389,17 +448,34 @@ def main() -> None:
                                 "condition_on_progress"
                             ],
                         )
-                        chunk = (
+                        prefix_raw, prefix_len = (
+                            controller.prefix_for_prediction(
+                                use_prefix_conditioning=prefix_conditioning,
+                            )
+                        )
+                        if prefix_len > 0:
+                            prefix_scaled = scale_actions(
+                                torch.from_numpy(prefix_raw).float()
+                            ).to(device).unsqueeze(0)
+                            predicted = mean_fn(
+                                policy_batch,
+                                prefix=prefix_scaled,
+                                prefix_len=prefix_len,
+                            )
+                        else:
+                            predicted = mean_fn(policy_batch)
+                        controller.commit_prediction(
                             unscale_actions(
-                                mean_fn(policy_batch)[0, :exec_horizon]
+                                predicted[
+                                    0,
+                                    : int(bundle["chunk_size"]),
+                                ]
                             )
                             .cpu()
                             .numpy()
                         )
-                        chunk_index = 0
 
-                    obs, _, done, _ = env.step(chunk[chunk_index])
-                    chunk_index += 1
+                    obs, _, done, _ = env.step(controller.pop_action())
                     steps += 1
 
                     if not args.headless:

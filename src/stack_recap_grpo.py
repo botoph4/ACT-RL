@@ -41,6 +41,7 @@ from .recap_grpo import (
     group_relative_advantages,
     grpo_surrogate_loss,
 )
+from .stack_chunk_controller import cross_chunk_acceleration_loss
 from .stack_image_augment import ImageAugmentConfig, augment_wrist_images
 from .stack_rl import (
     FrankaStackWristVectorEnv,
@@ -304,6 +305,8 @@ class StackRecapGRPOTrainer:
         seed: int = 0,
         env_state_dim: int | None = None,
         smoothness_loss_weight: float = 0.0,
+        boundary_smoothness_weight: float = 0.0,
+        boundary_prefix_steps: int = 0,
         condition_on_progress: bool = False,
         progress_head: nn.Module | None = None,
         use_predicted_progress: bool = False,
@@ -333,6 +336,8 @@ class StackRecapGRPOTrainer:
         self.clip_eps = float(clip_eps)
         self.behavior_loss_weight = float(behavior_loss_weight)
         self.smoothness_loss_weight = float(smoothness_loss_weight)
+        self.boundary_smoothness_weight = float(boundary_smoothness_weight)
+        self.boundary_prefix_steps = int(boundary_prefix_steps)
         self.condition_on_progress = bool(condition_on_progress)
         self.progress_head = progress_head
         self.use_predicted_progress = bool(use_predicted_progress)
@@ -533,6 +538,35 @@ class StackRecapGRPOTrainer:
                 losses.append(float(loss.item()))
         return float(np.mean(losses)) if losses else 0.0
 
+    def _actor_boundary_smoothness(
+        self,
+        policy_batch: dict[str, torch.Tensor],
+        *,
+        advantage_class: int | None,
+    ) -> torch.Tensor:
+        """Train the committed-prefix path and penalize its first boundary."""
+        chunk_size = int(self.actor.model.config.chunk_size)
+        prefix_len = min(
+            self.boundary_prefix_steps,
+            chunk_size - 2,
+            self.c,
+        )
+        if self.boundary_smoothness_weight <= 0.0 or prefix_len < 2:
+            return self.actor.log_std.new_zeros(())
+        with torch.no_grad():
+            reference_chunk = self.ref_mean_fn(policy_batch)
+        conditioned = self.actor.mean(
+            policy_batch,
+            prefix=reference_chunk,
+            prefix_len=prefix_len,
+            advantage_class=advantage_class,
+        )
+        return cross_chunk_acceleration_loss(
+            conditioned,
+            reference_chunk,
+            prefix_len,
+        )
+
     def recap_update(
         self,
         *,
@@ -546,12 +580,15 @@ class StackRecapGRPOTrainer:
                 "recap_action_loss": 0.0,
                 "recap_behavior_loss": 0.0,
                 "recap_positive_fraction": 0.0,
+                "recap_smoothness_loss": 0.0,
+                "recap_boundary_smoothness_loss": 0.0,
             }
         losses: list[float] = []
         anchors: list[float] = []
         positive_fractions: list[float] = []
         grad_norms: list[float] = []
         smoothness_losses: list[float] = []
+        boundary_losses: list[float] = []
         for _ in range(epochs):
             batch = self.replay.sample(batch_size, self.rng)
             replay_obs = _augment_raw_obs(
@@ -587,10 +624,15 @@ class StackRecapGRPOTrainer:
                 reference,
             )
             smoothness = chunk_smoothness_loss(predicted)
+            boundary_smoothness = self._actor_boundary_smoothness(
+                policy_batch,
+                advantage_class=labels,
+            )
             loss = (
                 action_loss
                 + self.behavior_loss_weight * behavior_loss
                 + self.smoothness_loss_weight * smoothness
+                + self.boundary_smoothness_weight * boundary_smoothness
             )
 
             self.actor_opt.zero_grad(set_to_none=True)
@@ -602,6 +644,9 @@ class StackRecapGRPOTrainer:
             losses.append(float(loss.item()))
             anchors.append(float(behavior_loss.item()))
             smoothness_losses.append(float(smoothness.detach().item()))
+            boundary_losses.append(
+                float(boundary_smoothness.detach().item())
+            )
             positive_fractions.append(
                 float(
                     (labels == self.actor.positive_advantage_class).float().mean().item()
@@ -613,6 +658,9 @@ class StackRecapGRPOTrainer:
             "recap_positive_fraction": float(np.mean(positive_fractions)),
             "recap_grad_norm": float(np.mean(grad_norms)),
             "recap_smoothness_loss": float(np.mean(smoothness_losses)),
+            "recap_boundary_smoothness_loss": float(
+                np.mean(boundary_losses)
+            ),
         }
 
     def collect_groups(
@@ -980,6 +1028,7 @@ class StackRecapGRPOTrainer:
         ratios: list[float] = []
         grad_norms: list[float] = []
         smooth_losses: list[float] = []
+        boundary_losses: list[float] = []
         for _ in range(epochs):
             permutation = torch.randperm(total, device=self.device)
             for start in range(0, total, batch_size):
@@ -1017,10 +1066,15 @@ class StackRecapGRPOTrainer:
                     reference,
                 )
                 smoothness = chunk_smoothness_loss(conditioned_mean)
+                boundary_smoothness = self._actor_boundary_smoothness(
+                    policy_batch,
+                    advantage_class=self.actor.positive_advantage_class,
+                )
                 loss = (
                     policy_loss
                     + self.behavior_loss_weight * behavior_loss
                     + self.smoothness_loss_weight * smoothness
+                    + self.boundary_smoothness_weight * boundary_smoothness
                 )
 
                 self.actor_opt.zero_grad(set_to_none=True)
@@ -1037,6 +1091,9 @@ class StackRecapGRPOTrainer:
                 clipped_fractions.append(float(clipped.item()))
                 behavior_losses.append(float(behavior_loss.item()))
                 smooth_losses.append(float(smoothness.detach().item()))
+                boundary_losses.append(
+                    float(boundary_smoothness.detach().item())
+                )
         return {
             "grpo_policy_loss": float(np.mean(losses)),
             "grpo_clipped_fraction": float(np.mean(clipped_fractions)),
@@ -1067,6 +1124,9 @@ class StackRecapGRPOTrainer:
             "grpo_actor_std": float(self.actor._std().mean().item()),
             "grpo_grad_norm": float(np.mean(grad_norms)),
             "grpo_smoothness_loss": float(np.mean(smooth_losses)),
+            "grpo_boundary_smoothness_loss": float(
+                np.mean(boundary_losses)
+            ),
         }
 
     def train_step(

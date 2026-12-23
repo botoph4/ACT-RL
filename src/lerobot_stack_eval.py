@@ -20,6 +20,7 @@ from .franka_stack_env import (
     load_stack_model,
 )
 from .lerobot_stack_act import (
+    ACTION_DIM,
     CHUNK,
     EXEC,
     IMAGE_KEY,
@@ -31,7 +32,12 @@ from .lerobot_stack_act import (
     build_stack_act_config,
     make_reference_mean,
     raw_obs_to_policy_batch,
+    scale_actions,
     unscale_actions,
+)
+from .stack_chunk_controller import (
+    ChunkExecutionConfig,
+    ChunkedActionController,
 )
 
 
@@ -48,6 +54,9 @@ def evaluate_policy(
     exec_steps: int | None = None,
     chunk_size: int | None = None,
     temporal_ensemble_coeff: float | None = None,
+    overlap_steps: int = 4,
+    joint_smoothing_alpha: float = 1.0,
+    prefix_conditioning: bool = False,
     condition_on_progress: bool = False,
     use_third_person: bool = False,
     visual_progress_condition: bool = False,
@@ -112,6 +121,19 @@ def evaluate_policy(
                 if temporal_ensemble_coeff is not None
                 else None
             )
+            controller = (
+                None
+                if ensembler is not None
+                else ChunkedActionController(
+                    ChunkExecutionConfig(
+                        chunk_size=n_chunk,
+                        exec_horizon=n_exec,
+                        overlap_steps=int(overlap_steps),
+                        joint_smoothing_alpha=float(joint_smoothing_alpha),
+                    ),
+                    initial_action=obs[:ROBOT_STATE_DIM],
+                )
+            )
             n_steps_per_prediction = 1 if ensembler is not None else n_exec
             started = time.perf_counter()
 
@@ -158,8 +180,28 @@ def evaluate_policy(
                         unscale_actions(action_scaled).cpu().numpy()
                     )
                 else:
-                    chunk_scaled = mean_fn(policy_batch)[0, :n_exec]
-                    chunk_raw = unscale_actions(chunk_scaled).cpu().numpy()
+                    assert controller is not None
+                    prefix_raw, prefix_len = controller.prefix_for_prediction(
+                        use_prefix_conditioning=prefix_conditioning,
+                    )
+                    if prefix_len > 0:
+                        prefix_scaled = scale_actions(
+                            torch.from_numpy(prefix_raw).float()
+                        ).to(device).unsqueeze(0)
+                        predicted = mean_fn(
+                            policy_batch,
+                            prefix=prefix_scaled,
+                            prefix_len=prefix_len,
+                        )
+                    else:
+                        predicted = mean_fn(policy_batch)
+                    predicted_raw = (
+                        unscale_actions(predicted[0, :n_chunk])
+                        .cpu()
+                        .numpy()
+                    )
+                    controller.commit_prediction(predicted_raw)
+                    chunk_raw = None
 
                 progress_sum += abs(pred_progress - env.progress())
                 progress_count += 1
@@ -167,7 +209,12 @@ def evaluate_policy(
                 for k in range(n_steps_per_prediction):
                     if done or steps >= config.max_steps:
                         break
-                    obs, _, done, info = env.step(chunk_raw[k])
+                    action = (
+                        chunk_raw[k]
+                        if chunk_raw is not None
+                        else controller.pop_action()
+                    )
+                    obs, _, done, info = env.step(action)
                     steps += 1
                     cmd_vel_sum += float(info["command_vel_norm"])
                     cmd_acc_sum += float(info["command_acc_norm"])
@@ -303,7 +350,23 @@ def load_stack_checkpoint(
     policy = ACTPolicy(policy_config).to(device)
     policy.load_state_dict(checkpoint["policy"])
     policy.eval()
-    reference_mean = make_reference_mean(policy, device=device)
+    prefix_conditioning = bool(
+        checkpoint_config.get("prefix_conditioning", False)
+        and "prefix_projector" in checkpoint
+    )
+    prefix_projector = None
+    if "prefix_projector" in checkpoint:
+        prefix_projector = torch.nn.Linear(
+            ACTION_DIM,
+            int(policy.model.config.dim_model),
+        ).to(device)
+        prefix_projector.load_state_dict(checkpoint["prefix_projector"])
+        prefix_projector.eval()
+    reference_mean = make_reference_mean(
+        policy,
+        device=device,
+        prefix_projector=prefix_projector,
+    )
 
     progress_head = WristProgressHead(
         use_env_state=progress_use_env_state,
@@ -338,6 +401,10 @@ def load_stack_checkpoint(
             num_advantage_classes=num_advantage_classes,
             condition_on_progress=condition_on_progress,
         ).to(device)
+        if prefix_projector is not None:
+            actor.model.prefix_proj.load_state_dict(
+                prefix_projector.state_dict()
+            )
         actor.load_state_dict(checkpoint["actor"])
         actor.eval()
         if "deployment_advantage_class" in rl_config:
@@ -372,4 +439,12 @@ def load_stack_checkpoint(
         "algorithm": algorithm,
         "num_advantage_classes": num_advantage_classes,
         "deployment_advantage_class": deployment_advantage_class,
+        "prefix_conditioning": prefix_conditioning,
+        "prefix_projector": prefix_projector,
+        "chunk_overlap_steps": int(
+            checkpoint_config.get("chunk_overlap_steps", 4)
+        ),
+        "joint_smoothing_alpha": float(
+            checkpoint_config.get("joint_smoothing_alpha", 1.0)
+        ),
     }

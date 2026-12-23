@@ -53,6 +53,24 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="override how many predicted actions are executed per chunk",
     )
+    parser.add_argument(
+        "--overlap-steps",
+        type=int,
+        default=None,
+        help="override old/new chunk blending length",
+    )
+    parser.add_argument(
+        "--joint-smoothing-alpha",
+        type=float,
+        default=None,
+        help="override causal joint-target filter; 1 disables filtering",
+    )
+    parser.add_argument(
+        "--prefix-conditioning",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="override committed-prefix conditioning",
+    )
     parser.add_argument("--device", default="auto", choices=["auto", "cpu", "mps", "cuda"])
     parser.add_argument("--randomize", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument(
@@ -93,10 +111,24 @@ def main() -> None:
     actor = bundle["actor"]
     deployment_class = bundle.get("deployment_advantage_class")
 
-    def eval_actor_mean(policy_batch):
+    def eval_actor_mean(
+        policy_batch,
+        *,
+        prefix=None,
+        prefix_len=0,
+    ):
         if deployment_class is None:
-            return actor.mean(policy_batch)
-        return actor.mean(policy_batch, advantage_class=deployment_class)
+            return actor.mean(
+                policy_batch,
+                prefix=prefix,
+                prefix_len=prefix_len,
+            )
+        return actor.mean(
+            policy_batch,
+            prefix=prefix,
+            prefix_len=prefix_len,
+            advantage_class=deployment_class,
+        )
 
     policies = [item.strip() for item in args.policies.split(",") if item.strip()]
     results: dict[str, dict[str, float]] = {}
@@ -104,6 +136,21 @@ def main() -> None:
         int(args.exec_steps)
         if args.exec_steps is not None
         else int(bundle["exec_horizon"])
+    )
+    overlap_steps = (
+        int(args.overlap_steps)
+        if args.overlap_steps is not None
+        else int(bundle.get("chunk_overlap_steps", 4))
+    )
+    smoothing_alpha = (
+        float(args.joint_smoothing_alpha)
+        if args.joint_smoothing_alpha is not None
+        else float(bundle.get("joint_smoothing_alpha", 1.0))
+    )
+    prefix_conditioning = (
+        bool(args.prefix_conditioning)
+        if args.prefix_conditioning is not None
+        else bool(bundle.get("prefix_conditioning", False))
     )
     cfg = StackConfig(
         randomize=args.randomize,
@@ -144,6 +191,9 @@ def main() -> None:
             condition_on_progress=bundle["condition_on_progress"],
             exec_steps=exec_steps,
             chunk_size=bundle["chunk_size"],
+            overlap_steps=overlap_steps,
+            joint_smoothing_alpha=smoothing_alpha,
+            prefix_conditioning=prefix_conditioning,
             use_third_person=bundle["use_third_person"],
             visual_progress_condition=bundle[
                 "visual_progress_condition"
@@ -171,6 +221,9 @@ def main() -> None:
         "randomize_background": cfg.randomize_background,
         "chunk_size": bundle["chunk_size"],
         "exec_horizon": bundle["exec_horizon"],
+        "overlap_steps": overlap_steps,
+        "joint_smoothing_alpha": smoothing_alpha,
+        "prefix_conditioning": prefix_conditioning,
         "exec_steps_override": args.exec_steps,
         "image_size": bundle["image_size"],
         "results": results,

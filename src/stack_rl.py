@@ -28,6 +28,7 @@ from .lerobot_stack_act import (
     raw_obs_to_policy_batch,
     unscale_actions,
 )
+from .stack_chunk_controller import cross_chunk_acceleration_loss
 
 
 def chunk_smoothness_loss(actions: torch.Tensor) -> torch.Tensor:
@@ -196,6 +197,8 @@ class StackPPOTrainer:
         value_coef: float = 0.5,
         env_state_dim: int | None = None,
         smoothness_loss_weight: float = 0.0,
+        boundary_smoothness_weight: float = 0.0,
+        boundary_prefix_steps: int = 0,
         condition_on_progress: bool = False,
         progress_head: nn.Module | None = None,
         use_predicted_progress: bool = False,
@@ -216,6 +219,8 @@ class StackPPOTrainer:
         self.behavior_loss_weight = float(behavior_loss_weight)
         self.value_coef = float(value_coef)
         self.smoothness_loss_weight = float(smoothness_loss_weight)
+        self.boundary_smoothness_weight = float(boundary_smoothness_weight)
+        self.boundary_prefix_steps = int(boundary_prefix_steps)
         self.condition_on_progress = bool(condition_on_progress)
         self.progress_head = progress_head
         self.use_predicted_progress = bool(use_predicted_progress)
@@ -351,6 +356,7 @@ class StackPPOTrainer:
             "value_loss": 0.0,
             "behavior_mse": 0.0,
             "smoothness_loss": 0.0,
+            "boundary_smoothness_loss": 0.0,
         }
         update_batches = 0
         for _ in range(epochs):
@@ -382,10 +388,42 @@ class StackPPOTrainer:
                     policy_loss = -torch.minimum(surrogate_1, surrogate_2).mean()
                     behavior_mse = ((mean - ref_mean[ids]) ** 2).mean()
                     smoothness = chunk_smoothness_loss(mean)
+                    prefix_len = min(
+                        self.boundary_prefix_steps,
+                        int(self.actor.model.config.chunk_size) - 2,
+                        self.c,
+                    )
+                    if (
+                        self.boundary_smoothness_weight > 0.0
+                        and prefix_len >= 2
+                    ):
+                        with torch.no_grad():
+                            reference_full = self.ref_mean_fn(policy_batch)
+                        boundary_mean = self.actor.mean(
+                            policy_batch,
+                            prefix=reference_full,
+                            prefix_len=prefix_len,
+                        )
+                        boundary_smoothness = (
+                            cross_chunk_acceleration_loss(
+                                boundary_mean,
+                                reference_full,
+                                prefix_len,
+                            )
+                        )
+                    else:
+                        boundary_smoothness = torch.zeros(
+                            (),
+                            device=self.device,
+                        )
                 else:
                     policy_loss = torch.zeros((), device=self.device)
                     behavior_mse = torch.zeros((), device=self.device)
                     smoothness = torch.zeros((), device=self.device)
+                    boundary_smoothness = torch.zeros(
+                        (),
+                        device=self.device,
+                    )
                 value = self.critic(mini_obs)
                 value_loss = F.mse_loss(value, ret_flat[ids])
                 if update_actor:
@@ -394,6 +432,8 @@ class StackPPOTrainer:
                         + self.value_coef * value_loss
                         + self.behavior_loss_weight * behavior_mse
                         + self.smoothness_loss_weight * smoothness
+                        + self.boundary_smoothness_weight
+                        * boundary_smoothness
                     )
                 else:
                     loss = value_loss
@@ -409,6 +449,9 @@ class StackPPOTrainer:
                 stats["value_loss"] += float(value_loss.detach().item())
                 stats["behavior_mse"] += float(behavior_mse.detach().item())
                 stats["smoothness_loss"] += float(smoothness.detach().item())
+                stats["boundary_smoothness_loss"] += float(
+                    boundary_smoothness.detach().item()
+                )
                 update_batches += 1
 
         for key in stats:

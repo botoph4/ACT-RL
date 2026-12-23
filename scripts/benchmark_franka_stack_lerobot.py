@@ -111,9 +111,16 @@ def actor_mean_fn(actor: LeRobotWristChunkActor):
     if actor.num_advantage_classes >= 3:
         advantage_class = actor.positive_advantage_class
 
-        def mean_fn(policy_batch):
+        def mean_fn(
+            policy_batch,
+            *,
+            prefix=None,
+            prefix_len=0,
+        ):
             return actor.mean(
                 policy_batch,
+                prefix=prefix,
+                prefix_len=prefix_len,
                 advantage_class=advantage_class,
             )
 
@@ -140,6 +147,15 @@ def eval_checkpoint(
     )
     image_size = int(bundle["image_size"])
     seed = int(args.eval_seed)
+    runtime = {
+        "overlap_steps": int(bundle.get("chunk_overlap_steps", 4)),
+        "joint_smoothing_alpha": float(
+            bundle.get("joint_smoothing_alpha", 1.0)
+        ),
+        "prefix_conditioning": bool(
+            bundle.get("prefix_conditioning", False)
+        ),
+    }
     result: dict[str, Any] = {
         "checkpoint": str(checkpoint_path),
         "algorithm": "bc" if bundle["actor"] is None else bundle["algorithm"],
@@ -157,6 +173,7 @@ def eval_checkpoint(
             exec_steps=int(bundle["exec_horizon"]),
             chunk_size=int(bundle["chunk_size"]),
             condition_on_progress=condition_on_progress,
+            **runtime,
         )
     actor = bundle["actor"]
     if actor is not None:
@@ -172,6 +189,7 @@ def eval_checkpoint(
             exec_steps=int(bundle["exec_horizon"]),
             chunk_size=int(bundle["chunk_size"]),
             condition_on_progress=condition_on_progress,
+            **runtime,
         )
         actor.ref_mean_fn = None
         result["single_pass"] = evaluate_policy(
@@ -185,6 +203,7 @@ def eval_checkpoint(
             exec_steps=int(bundle["exec_horizon"]),
             chunk_size=int(bundle["chunk_size"]),
             condition_on_progress=condition_on_progress,
+            **runtime,
         )
     return result
 

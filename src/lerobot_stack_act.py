@@ -33,6 +33,7 @@ from lerobot.policies.act.configuration_act import ACTConfig
 from lerobot.policies.act.modeling_act import ACTPolicy
 from lerobot.utils.constants import ACTION, OBS_ENV_STATE, OBS_IMAGES, OBS_STATE
 
+from .stack_chunk_controller import cross_chunk_acceleration_loss
 from .stack_image_augment import ImageAugmentConfig, augment_wrist_images
 
 
@@ -44,8 +45,8 @@ ROBOT_STATE_DIM = 8  # 7 arm joints + finger opening
 ENV_STATE_DIM = 19  # gripper (3) + blocks (9) + target (3) + grasped (1) + yaws (3)
 OBSERVABLE_ENV_STATE_DIM = 7  # gripper (3) + target (3) + grasped (1)
 ACTION_DIM = 8
-CHUNK = int(os.environ.get("LEROBOT_STACK_CHUNK_SIZE", "8"))
-EXEC = int(os.environ.get("LEROBOT_STACK_EXEC_STEPS", "6"))
+CHUNK = int(os.environ.get("LEROBOT_STACK_CHUNK_SIZE", "16"))
+EXEC = int(os.environ.get("LEROBOT_STACK_EXEC_STEPS", "8"))
 if EXEC < 1 or EXEC > CHUNK:
     raise ValueError(f"Invalid chunk/exec horizon: CHUNK={CHUNK}, EXEC={EXEC}")
 GRIPPER_SCALE = 25.0
@@ -230,6 +231,13 @@ def unscale_actions(scaled_actions: torch.Tensor) -> torch.Tensor:
     raw = scaled_actions.clone()
     raw[..., 7] = (raw[..., 7] / GRIPPER_SCALE).clamp(0.0, 0.04)
     return raw
+
+
+def scale_actions(raw_actions: torch.Tensor) -> torch.Tensor:
+    """Convert physical joint/gripper targets to policy action units."""
+    scaled = raw_actions.clone()
+    scaled[..., 7] = scaled[..., 7] * GRIPPER_SCALE
+    return scaled
 
 
 @dataclass
@@ -527,7 +535,13 @@ def _optimise_bc_batch(
     *,
     grad_clip: float,
     device: str | torch.device,
-) -> tuple[float, float, float]:
+    prefix_projector: nn.Module | None = None,
+    prefix_max_len: int = 0,
+    prefix_probability: float = 0.0,
+    prefix_self_probability: float = 0.0,
+    prefix_weight: float = 1.0,
+    boundary_weight: float = 0.0,
+) -> tuple[float, float, float, float, float]:
     if policy.config.image_features:
         batch[OBS_IMAGES] = [
             batch[key] for key in policy.config.image_features
@@ -553,15 +567,94 @@ def _optimise_bc_batch(
                 - log_sigma_x2_hat.exp()
             )
         ).sum(-1).mean()
-    loss = l1_loss + kld_loss * policy.config.kl_weight
+    prefix_l1 = torch.zeros((), device=device)
+    boundary_loss = torch.zeros((), device=device)
+    prefix_max = min(
+        int(prefix_max_len),
+        int(policy.config.chunk_size) - 2,
+    )
+    if (
+        prefix_projector is not None
+        and prefix_max >= 2
+        and prefix_probability > 0.0
+    ):
+        target = batch[ACTION]
+        batch_size, steps, _ = target.shape
+        active = (
+            torch.rand(batch_size, device=device)
+            < float(prefix_probability)
+        ) & ~batch["action_is_pad"].all(dim=1)
+        random_lengths = torch.randint(
+            2,
+            prefix_max + 1,
+            (batch_size,),
+            device=device,
+        )
+        prefix_len = torch.where(
+            active,
+            random_lengths,
+            torch.zeros_like(random_lengths),
+        )
+        prefix_target = target.detach().clone()
+        if prefix_self_probability > 0.0:
+            use_self = (
+                torch.rand(batch_size, device=device)
+                < float(prefix_self_probability)
+            ) & active
+            predicted_prefix = actions_hat.detach()
+            positions = torch.arange(steps, device=device).unsqueeze(0)
+            prefix_mask = (
+                (positions < prefix_len.unsqueeze(1))
+                & use_self.unsqueeze(1)
+            ).unsqueeze(-1)
+            prefix_target = torch.where(
+                prefix_mask,
+                predicted_prefix,
+                prefix_target,
+            )
+        prefix_prediction = conditioned_act_mean(
+            policy.model,
+            batch,
+            prefix_projector,
+            prefix=prefix_target,
+            prefix_len=prefix_len,
+        )
+        positions = torch.arange(steps, device=device).unsqueeze(0)
+        suffix_mask = positions >= prefix_len.unsqueeze(1)
+        suffix_valid = suffix_mask.unsqueeze(-1) & valid_mask & active[:, None, None]
+        prefix_err = F.l1_loss(
+            target,
+            prefix_prediction,
+            reduction="none",
+        )
+        prefix_l1 = (prefix_err * suffix_valid).sum() / (
+            suffix_valid.sum() * prefix_err.shape[-1]
+        ).clamp_min(1)
+        boundary_loss = cross_chunk_acceleration_loss(
+            prefix_prediction,
+            prefix_target,
+            prefix_len,
+        )
+
+    loss = (
+        l1_loss
+        + kld_loss * policy.config.kl_weight
+        + float(prefix_weight) * prefix_l1
+        + float(boundary_weight) * boundary_loss
+    )
     optimizer.zero_grad(set_to_none=True)
     loss.backward()
-    nn.utils.clip_grad_norm_(policy.parameters(), grad_clip)
+    parameters = list(policy.parameters())
+    if prefix_projector is not None:
+        parameters.extend(prefix_projector.parameters())
+    nn.utils.clip_grad_norm_(parameters, grad_clip)
     optimizer.step()
     return (
         float(l1_loss.detach()),
         float(raw_l1.detach()),
         float(kld_loss.detach()),
+        float(prefix_l1.detach()),
+        float(boundary_loss.detach()),
     )
 
 
@@ -581,10 +674,19 @@ def train_bc(
     image_augment: ImageAugmentConfig | None = None,
     progress_head: nn.Module | None = None,
     use_predicted_progress: bool = False,
+    prefix_projector: nn.Module | None = None,
+    prefix_max_len: int = 0,
+    prefix_probability: float = 0.0,
+    prefix_self_probability: float = 0.0,
+    prefix_weight: float = 1.0,
+    boundary_weight: float = 0.0,
 ) -> dict[str, list[float]]:
     """Behavior-clone ACT, emphasizing grasp/release alignment chunks."""
+    parameters = list(policy.get_optim_params())
+    if prefix_projector is not None:
+        parameters.extend(prefix_projector.parameters())
     optimizer = torch.optim.AdamW(
-        policy.get_optim_params(),
+        parameters,
         lr=learning_rate,
         weight_decay=policy.config.optimizer_weight_decay,
     )
@@ -611,7 +713,13 @@ def train_bc(
             offset += length
         sample_weights = sample_weights / sample_weights.mean().clamp_min(1e-8)
 
-    history: dict[str, list[float]] = {"l1": [], "kl": [], "raw_l1": []}
+    history: dict[str, list[float]] = {
+        "l1": [],
+        "kl": [],
+        "raw_l1": [],
+        "prefix_l1": [],
+        "boundary_acc": [],
+    }
     n = data.sample_count
     env_feature = getattr(policy.config, "env_state_feature", None)
     condition_on_progress = bool(
@@ -626,6 +734,8 @@ def train_bc(
         batches = 0
         l1_acc = kl_acc = 0.0
         raw_l1_acc = 0.0
+        prefix_l1_acc = 0.0
+        boundary_acc = 0.0
         examples = 0
         for i in range(0, n, batch_size):
             if max_batches_per_epoch is not None and batches >= max_batches_per_epoch:
@@ -640,17 +750,31 @@ def train_bc(
                 progress_head=progress_head,
                 use_predicted_progress=use_predicted_progress,
             )
-            l1_loss, raw_l1, kld_loss = _optimise_bc_batch(
+            (
+                l1_loss,
+                raw_l1,
+                kld_loss,
+                prefix_l1,
+                boundary_loss,
+            ) = _optimise_bc_batch(
                 policy,
                 optimizer,
                 batch,
                 sample_weights[ids],
                 grad_clip=grad_clip,
                 device=device,
+                prefix_projector=prefix_projector,
+                prefix_max_len=prefix_max_len,
+                prefix_probability=prefix_probability,
+                prefix_self_probability=prefix_self_probability,
+                prefix_weight=prefix_weight,
+                boundary_weight=boundary_weight,
             )
             l1_acc += l1_loss * len(ids)
             raw_l1_acc += raw_l1 * len(ids)
             kl_acc += kld_loss * len(ids)
+            prefix_l1_acc += prefix_l1 * len(ids)
+            boundary_acc += boundary_loss * len(ids)
             examples += len(ids)
             batches += 1
 
@@ -670,26 +794,44 @@ def train_bc(
                         condition_on_progress=condition_on_progress,
                         image_augment=image_augment,
                     )
-                    l1_loss, raw_l1, kld_loss = _optimise_bc_batch(
+                    (
+                        l1_loss,
+                        raw_l1,
+                        kld_loss,
+                        prefix_l1,
+                        boundary_loss,
+                    ) = _optimise_bc_batch(
                         policy,
                         optimizer,
                         batch,
                         dagger_weights[ids],
                         grad_clip=grad_clip,
                         device=device,
+                        prefix_projector=prefix_projector,
+                        prefix_max_len=prefix_max_len,
+                        prefix_probability=prefix_probability,
+                        prefix_self_probability=prefix_self_probability,
+                        prefix_weight=prefix_weight,
+                        boundary_weight=boundary_weight,
                     )
                     l1_acc += l1_loss * len(ids)
                     raw_l1_acc += raw_l1 * len(ids)
                     kl_acc += kld_loss * len(ids)
+                    prefix_l1_acc += prefix_l1 * len(ids)
+                    boundary_acc += boundary_loss * len(ids)
                     examples += len(ids)
         history["l1"].append(l1_acc / max(1, examples))
         history["raw_l1"].append(raw_l1_acc / max(1, examples))
         history["kl"].append(kl_acc / max(1, examples))
+        history["prefix_l1"].append(prefix_l1_acc / max(1, examples))
+        history["boundary_acc"].append(boundary_acc / max(1, examples))
         print(
             f"BC epoch {epoch + 1}/{epochs}: "
             f"l1={history['l1'][-1]:.6f} "
             f"raw_l1={history['raw_l1'][-1]:.6f} "
-            f"kl={history['kl'][-1]:.6f}"
+            f"kl={history['kl'][-1]:.6f} "
+            f"prefix_l1={history['prefix_l1'][-1]:.6f} "
+            f"boundary_acc={history['boundary_acc'][-1]:.6f}"
             + (
                 f" dagger={dagger_samples.sample_count}"
                 if dagger_samples is not None
@@ -699,15 +841,128 @@ def train_bc(
     return history
 
 
-def make_reference_mean(policy: ACTPolicy, device: str | torch.device = "cpu"):
+def conditioned_act_mean(
+    model,
+    policy_batch: dict[str, torch.Tensor],
+    prefix_projector: nn.Module | None,
+    *,
+    prefix: torch.Tensor | None = None,
+    prefix_len: int | torch.Tensor = 0,
+) -> torch.Tensor:
+    """Run ACT with zero-latent inference and optional committed-prefix queries.
+
+    ``prefix_len`` may be a scalar or one length per batch item.  Using a
+    per-sample tensor is required for boundary-conditioned behavior-cloning
+    batches and for scheduled self-prefix sampling.
+    """
+    state = policy_batch[OBS_STATE]
+    batch = state.shape[0]
+    latent = torch.zeros(
+        batch,
+        model.config.latent_dim,
+        device=state.device,
+        dtype=state.dtype,
+    )
+    tokens = [model.encoder_latent_input_proj(latent)]
+    pos_embed = list(model.encoder_1d_feature_pos_embed.weight.unsqueeze(1))
+    if model.config.robot_state_feature:
+        tokens.append(model.encoder_robot_state_input_proj(state))
+    if model.config.env_state_feature:
+        tokens.append(
+            model.encoder_env_state_input_proj(policy_batch[OBS_ENV_STATE])
+        )
+    for image in policy_batch[OBS_IMAGES]:
+        features = model.backbone(image)["feature_map"]
+        camera_pos = model.encoder_cam_feat_pos_embed(features).to(
+            dtype=features.dtype
+        )
+        features = model.encoder_img_feat_input_proj(features)
+        camera_tokens = (
+            features.permute(0, 2, 3, 1)
+            .reshape(batch, -1, features.shape[1])
+            .permute(1, 0, 2)
+        )
+        camera_pos = (
+            camera_pos.permute(0, 2, 3, 1)
+            .reshape(camera_pos.shape[0], -1, camera_pos.shape[1])
+            .permute(1, 0, 2)
+        )
+        tokens.extend(list(camera_tokens))
+        pos_embed.extend(list(camera_pos))
+
+    encoder_out = model.encoder(
+        torch.stack(tokens, dim=0),
+        pos_embed=torch.stack(pos_embed, dim=0),
+    )
+    encoder_pos_embed = torch.stack(pos_embed, dim=0)
+    decoder_in = torch.zeros(
+        model.config.chunk_size,
+        batch,
+        model.config.dim_model,
+        dtype=encoder_pos_embed.dtype,
+        device=state.device,
+    )
+    if prefix is not None:
+        if prefix_projector is None:
+            raise ValueError("prefix conditioning requires prefix_projector")
+        prefix = prefix[:, : model.config.chunk_size]
+        prefix_emb = prefix_projector(prefix).transpose(0, 1)
+        if isinstance(prefix_len, int):
+            length = max(0, min(prefix_len, model.config.chunk_size))
+            decoder_in[:length] = prefix_emb[:length]
+        else:
+            lengths = torch.as_tensor(
+                prefix_len,
+                device=state.device,
+                dtype=torch.long,
+            ).clamp(0, model.config.chunk_size)
+            positions = torch.arange(
+                model.config.chunk_size,
+                device=state.device,
+            ).unsqueeze(1)
+            mask = positions < lengths.unsqueeze(0)
+            decoder_in = torch.where(
+                mask.unsqueeze(-1),
+                prefix_emb,
+                decoder_in,
+            )
+
+    decoder_out = model.decoder(
+        decoder_in,
+        encoder_out,
+        encoder_pos_embed=encoder_pos_embed,
+        decoder_pos_embed=model.decoder_pos_embed.weight.unsqueeze(1),
+    )
+    return model.action_head(decoder_out.transpose(0, 1))
+
+
+def make_reference_mean(
+    policy: ACTPolicy,
+    device: str | torch.device = "cpu",
+    prefix_projector: nn.Module | None = None,
+):
     """Return the frozen deterministic ACT mean in scaled action units."""
     model = policy.model.to(device).eval()
     for parameter in model.parameters():
         parameter.requires_grad_(False)
 
-    def reference_mean(policy_batch: dict[str, torch.Tensor]) -> torch.Tensor:
+    def reference_mean(
+        policy_batch: dict[str, torch.Tensor],
+        *,
+        prefix: torch.Tensor | None = None,
+        prefix_len: int | torch.Tensor = 0,
+    ) -> torch.Tensor:
         with torch.no_grad():
-            actions, _ = model(policy_batch)
+            if prefix is not None and int(torch.as_tensor(prefix_len).max().item()) > 0:
+                actions = conditioned_act_mean(
+                    model,
+                    policy_batch,
+                    prefix_projector,
+                    prefix=prefix,
+                    prefix_len=prefix_len,
+                )
+            else:
+                actions, _ = model(policy_batch)
         return actions
 
     return reference_mean
@@ -880,7 +1135,11 @@ class LeRobotWristChunkActor(nn.Module):
             advantage_class=advantage_class,
         )
         if self.ref_mean_fn is not None:
-            reference = self.ref_mean_fn(policy_batch)
+            reference = self.ref_mean_fn(
+                policy_batch,
+                prefix=prefix,
+                prefix_len=prefix_len,
+            )
             deviation = (actions - reference).clamp(-self.max_deviation, self.max_deviation)
             actions = reference + deviation
         return actions
@@ -919,7 +1178,12 @@ class LeRobotWristChunkActor(nn.Module):
         ).view(1, 1, ACTION_DIM)
         return ((actions - reference) / tolerance).pow(2).mean()
 
-    def set_trainable_scope(self, *, freeze_backbone: bool) -> None:
+    def set_trainable_scope(
+        self,
+        *,
+        freeze_backbone: bool,
+        train_prefix_projector: bool = True,
+    ) -> None:
         """Optionally freeze the ACT trunk for conservative RL adaptation."""
         if not freeze_backbone:
             return
@@ -929,6 +1193,8 @@ class LeRobotWristChunkActor(nn.Module):
             )
         for parameter in self.model.parameters():
             parameter.requires_grad_(False)
+        if train_prefix_projector and hasattr(self.model, "prefix_proj"):
+            self.model.prefix_proj.requires_grad_(True)
         self.log_std.requires_grad_(False)
 
     def sample(

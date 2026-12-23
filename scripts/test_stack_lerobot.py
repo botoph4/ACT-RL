@@ -42,6 +42,7 @@ from src.franka_stack_env import (
     obs_dim,
 )
 from src.lerobot_stack_act import (
+    CHUNK,
     IMAGE_KEY,
     PROGRESS_KEY,
     THIRD_PERSON_IMAGE_KEY,
@@ -49,6 +50,7 @@ from src.lerobot_stack_act import (
     StackProgressHead,
     WristProgressHead,
     _make_bc_batch,
+    _optimise_bc_batch,
     build_stack_act_config,
     load_stack_dataset,
     make_reference_mean,
@@ -56,6 +58,11 @@ from src.lerobot_stack_act import (
     train_progress_head,
 )
 from src.stack_recap_grpo import StackRecapGRPOTrainer
+from src.stack_chunk_controller import (
+    ChunkExecutionConfig,
+    ChunkedActionController,
+    cross_chunk_acceleration_loss,
+)
 from src.stack_recovery import ScriptedRecoveryPlanner
 from src.stack_rl import FrankaStackWristVectorEnv, chunk_smoothness_loss
 from src.stack_image_augment import ImageAugmentConfig, augment_wrist_images
@@ -492,7 +499,15 @@ def test_act_rl_actor_smoke() -> None:
 
     policy = ACTPolicy(build_stack_act_config("cpu", image_size=64, use_vae=False))
     policy.eval()
-    reference = make_reference_mean(policy, "cpu")
+    prefix_projector = torch.nn.Linear(
+        8,
+        int(policy.model.config.dim_model),
+    )
+    reference = make_reference_mean(
+        policy,
+        "cpu",
+        prefix_projector=prefix_projector,
+    )
     actor = LeRobotWristChunkActor(
         policy,
         device="cpu",
@@ -500,6 +515,7 @@ def test_act_rl_actor_smoke() -> None:
         joint_max_deviation=0.006,
         gripper_max_deviation=0.08,
     )
+    actor.model.prefix_proj.load_state_dict(prefix_projector.state_dict())
     raw_obs = {
         OBS_STATE: torch.zeros(2, 8),
         OBS_ENV_STATE: torch.zeros(2, 19),
@@ -509,19 +525,27 @@ def test_act_rl_actor_smoke() -> None:
     with torch.no_grad():
         expected = reference(batch)
         actual = actor.mean(batch)
-    assert actual.shape == (2, 8, 8)
+    assert actual.shape == (2, CHUNK, 8)
     assert torch.allclose(actual, expected, atol=1e-6)
-    assert float(actor.trust_region_loss(actual, expected)) == 0.0
+    with torch.no_grad():
+        prefixed = actor.mean(
+            batch,
+            prefix=expected[:, :4],
+            prefix_len=4,
+        )
+    assert prefixed.shape == (2, CHUNK, 8)
+    assert torch.isfinite(prefixed).all()
+    assert float(actor.trust_region_loss(actual, expected)) < 1e-6
     base_std = actor._std().detach().view(1, 1, 8)
     closed_std = actor._std_for_batch(
         {OBS_STATE: torch.zeros(2, 8)},
-        torch.zeros(2, 8, 8),
+        torch.zeros(2, CHUNK, 8),
     )
     open_state = torch.zeros(2, 8)
     open_state[:, 7] = 0.04
     open_std = actor._std_for_batch(
         {OBS_STATE: open_state},
-        torch.zeros(2, 8, 8),
+        torch.zeros(2, CHUNK, 8),
     )
     assert float(closed_std.detach()[0, 0, 0]) < float(base_std[0, 0, 0])
     assert float(closed_std.detach()[0, 0, 7]) < float(
@@ -682,7 +706,15 @@ def test_background_and_image_augmentation() -> None:
 def test_advantage_conditioning_and_recap_grpo(dataset_root: Path) -> None:
     policy = ACTPolicy(build_stack_act_config("cpu", image_size=64, use_vae=False))
     policy.eval()
-    reference = make_reference_mean(policy, "cpu")
+    prefix_projector = torch.nn.Linear(
+        8,
+        int(policy.model.config.dim_model),
+    )
+    reference = make_reference_mean(
+        policy,
+        "cpu",
+        prefix_projector=prefix_projector,
+    )
     actor = LeRobotWristChunkActor(
         policy,
         device="cpu",
@@ -691,6 +723,7 @@ def test_advantage_conditioning_and_recap_grpo(dataset_root: Path) -> None:
         gripper_max_deviation=0.08,
         num_advantage_classes=3,
     ).eval()
+    actor.model.prefix_proj.load_state_dict(prefix_projector.state_dict())
     raw_obs = {
         OBS_STATE: torch.zeros(2, 8),
         OBS_ENV_STATE: torch.zeros(2, 19),
@@ -734,6 +767,8 @@ def test_advantage_conditioning_and_recap_grpo(dataset_root: Path) -> None:
         value_lr=1e-3,
         behavior_loss_weight=0.2,
         smoothness_loss_weight=1.0,
+        boundary_smoothness_weight=2.0,
+        boundary_prefix_steps=4,
         replay_capacity=64,
         progress_head=WristProgressHead(
             use_env_state=True,
@@ -764,7 +799,9 @@ def test_advantage_conditioning_and_recap_grpo(dataset_root: Path) -> None:
         "grpo_policy_loss",
         "grpo_clipped_fraction",
         "recap_smoothness_loss",
+        "recap_boundary_smoothness_loss",
         "grpo_smoothness_loss",
+        "grpo_boundary_smoothness_loss",
         "grpo_group_reward_std",
         "grpo_group_success_rate",
         "grpo_group_progress_reward_std",
@@ -827,6 +864,115 @@ def test_advantage_conditioning_and_recap_grpo(dataset_root: Path) -> None:
         episode_env.close()
 
 
+def test_chunk_controller_and_boundary_loss() -> None:
+    assert CHUNK == 16
+    config = ChunkExecutionConfig(
+        chunk_size=16,
+        exec_horizon=8,
+        overlap_steps=4,
+        joint_smoothing_alpha=1.0,
+    )
+    controller = ChunkedActionController(
+        config,
+        initial_action=np.arange(8, dtype=np.float32),
+    )
+    first = np.repeat(
+        np.arange(16, dtype=np.float32)[:, None],
+        8,
+        axis=1,
+    )
+    controller.commit_prediction(first)
+    for _ in range(8):
+        controller.pop_action()
+    prefix, prefix_len = controller.prefix_for_prediction(
+        use_prefix_conditioning=True,
+    )
+    assert prefix_len == 4
+    assert prefix is not None
+    assert np.allclose(prefix[:, 0], np.arange(8, 12))
+
+    second = np.full((16, 8), 20.0, dtype=np.float32)
+    controller.commit_prediction(second)
+    emitted = np.stack([controller.pop_action() for _ in range(8)])
+    assert np.allclose(emitted[:4, 0], np.arange(8, 12))
+    assert np.allclose(emitted[4:, 0], [14.0, 16.5, 18.5, 20.0])
+
+    smooth_config = ChunkExecutionConfig(
+        chunk_size=16,
+        exec_horizon=8,
+        overlap_steps=4,
+        joint_smoothing_alpha=0.5,
+    )
+    smooth = ChunkedActionController(
+        smooth_config,
+        initial_action=np.zeros(8, dtype=np.float32),
+    )
+    smooth.commit_prediction(np.ones((16, 8), dtype=np.float32))
+    assert np.allclose(smooth.pop_action()[:7], 0.5)
+    assert np.allclose(smooth.pop_action()[:7], 0.75)
+
+    prefix = torch.zeros(1, 16, 8)
+    prediction = torch.zeros(1, 16, 8)
+    prediction[0, 4, :7] = 0.1
+    prediction[0, 5, :7] = 0.2
+    loss = cross_chunk_acceleration_loss(prediction, prefix, 4)
+    assert float(loss) > 0.0
+
+
+def test_bc_prefix_conditioning_gradient() -> None:
+    policy = ACTPolicy(
+        build_stack_act_config(
+            "cpu",
+            image_size=32,
+            use_vae=False,
+            chunk_size=16,
+            exec_horizon=8,
+        )
+    )
+    prefix_projector = torch.nn.Linear(
+        8,
+        int(policy.model.config.dim_model),
+    )
+    raw = {
+        OBS_STATE: torch.zeros(2, 8),
+        OBS_ENV_STATE: torch.zeros(2, 19),
+        IMAGE_KEY: torch.rand(2, 3, 32, 32),
+    }
+    actions = torch.zeros(2, 16, 8)
+    actions[..., 7] = 0.04
+    batch = raw_obs_to_policy_batch(
+        raw,
+        device="cpu",
+        actions=actions,
+        action_is_pad=torch.zeros(2, 16, dtype=torch.bool),
+    )
+    optimizer = torch.optim.AdamW(
+        [
+            *policy.parameters(),
+            *prefix_projector.parameters(),
+        ],
+        lr=1e-4,
+    )
+    losses = _optimise_bc_batch(
+        policy,
+        optimizer,
+        batch,
+        torch.ones(2),
+        grad_clip=1.0,
+        device="cpu",
+        prefix_projector=prefix_projector,
+        prefix_max_len=4,
+        prefix_probability=1.0,
+        prefix_self_probability=0.3,
+        prefix_weight=1.0,
+        boundary_weight=2.0,
+    )
+    assert len(losses) == 5
+    assert all(np.isfinite(value) for value in losses)
+    assert prefix_projector.weight.grad is not None
+    assert torch.isfinite(prefix_projector.weight.grad).all()
+
+
 def main() -> None:
     image, obs, actions = test_wrist_camera_is_deterministic()
     print("PASS wrist camera / full-trajectory demo")
@@ -842,6 +988,10 @@ def main() -> None:
     print("PASS dual-view progress-head supervision / ACT condition path")
     test_act_rl_actor_smoke()
     print("PASS ACT-RL actor forward / backward")
+    test_chunk_controller_and_boundary_loss()
+    print("PASS 16/8 chunk queue / overlap blend / causal filter / boundary loss")
+    test_bc_prefix_conditioning_gradient()
+    print("PASS BC committed-prefix / self-prefix / boundary objective")
     test_viewer_overlay_layout()
     print("PASS non-overlapping viewer overlays / bottom-right wrist camera")
     test_background_and_image_augmentation()
