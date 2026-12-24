@@ -83,6 +83,8 @@ LeRobot 腕部相机 stack 路线现默认使用 `chunk_size=16`、`exec_horizon
 [纯视觉任务裁判员](docs/visual_referee.md)。
 带六维腕部力、contact/lift_ready 事件标签和近景第三视角的数据采集、力 TCN
 裁判员及自动抬起接入见 [六维力接触裁判员](docs/wrench_contact_referee.md)。
+无接触双视角 ACT 的闭环 DAgger、专家纠正与 100 局盲测结果见
+[双视角无接触 ACT 的闭环 DAgger](docs/franka_stack_dagger.md)。
 
 ```bash
 # 1. 采集完整示教（40 Hz，关节角 + 腕部相机 + progress）

@@ -43,6 +43,7 @@ from src.franka_stack_env import (
 )
 from src.lerobot_stack_act import (
     CHUNK,
+    DaggerSamples,
     IMAGE_KEY,
     PROGRESS_KEY,
     THIRD_PERSON_IMAGE_KEY,
@@ -51,6 +52,7 @@ from src.lerobot_stack_act import (
     StackProgressHead,
     WristProgressHead,
     _make_bc_batch,
+    _make_dagger_batch,
     _optimise_bc_batch,
     build_stack_act_config,
     load_stack_dataset,
@@ -1217,6 +1219,53 @@ def test_bc_prefix_conditioning_gradient() -> None:
     )
 
 
+def test_dagger_predicted_progress_batch() -> None:
+    torch.manual_seed(0)
+    samples = DaggerSamples(
+        states=torch.rand(2, 8),
+        env_states=torch.rand(2, 7),
+        images=torch.randint(0, 256, (2, 3, 32, 32), dtype=torch.uint8),
+        actions=torch.randn(2, 16, 8),
+        progress=torch.tensor([[0.0], [0.0]]),
+        third_person_images=torch.randint(
+            0,
+            256,
+            (2, 3, 32, 32),
+            dtype=torch.uint8,
+        ),
+    )
+    progress_head = WristProgressHead(
+        use_env_state=False,
+        env_state_dim=7,
+        use_third_person=True,
+    ).eval()
+    ids = torch.tensor([0, 1])
+    batch = _make_dagger_batch(
+        samples,
+        ids,
+        "cpu",
+        condition_on_progress=True,
+        progress_head=progress_head,
+        use_predicted_progress=True,
+    )
+    with torch.no_grad():
+        head_obs = {
+            OBS_STATE: samples.states,
+            OBS_ENV_STATE: samples.env_states,
+            IMAGE_KEY: samples.images.float() / 255.0,
+            THIRD_PERSON_IMAGE_KEY: (
+                samples.third_person_images.float() / 255.0
+            ),
+        }
+        expected = progress_head(head_obs).reshape(-1)
+    conditioned_progress = batch[OBS_ENV_STATE][:, 7]
+    assert torch.allclose(conditioned_progress, expected)
+    assert not torch.allclose(
+        conditioned_progress,
+        samples.progress.reshape(-1),
+    )
+
+
 def main() -> None:
     image, obs, actions = test_wrist_camera_is_deterministic()
     print("PASS wrist camera / full-trajectory demo")
@@ -1242,6 +1291,8 @@ def main() -> None:
     print("PASS wrench contact referee / two-output automatic lift gate")
     test_bc_prefix_conditioning_gradient()
     print("PASS BC committed-prefix / self-prefix / boundary objective")
+    test_dagger_predicted_progress_batch()
+    print("PASS DAgger samples use visual progress-head conditioning")
     test_viewer_overlay_layout()
     print("PASS non-overlapping viewer overlays / bottom-right wrist camera")
     test_background_and_image_augmentation()

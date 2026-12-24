@@ -615,6 +615,8 @@ def _make_dagger_batch(
     device: str | torch.device,
     condition_on_progress: bool = False,
     image_augment: ImageAugmentConfig | None = None,
+    progress_head: nn.Module | None = None,
+    use_predicted_progress: bool = False,
 ) -> dict[str, torch.Tensor]:
     images = samples.images[sample_ids].to(device).float() / 255.0
     if image_augment is not None:
@@ -637,7 +639,25 @@ def _make_dagger_batch(
     if third_person_images is not None:
         raw_obs[THIRD_PERSON_IMAGE_KEY] = third_person_images
     if condition_on_progress:
-        raw_obs[PROGRESS_KEY] = samples.progress[sample_ids]
+        if use_predicted_progress:
+            if progress_head is None:
+                raise ValueError(
+                    "use_predicted_progress requires a supervised progress_head"
+                )
+            head_obs = {
+                OBS_STATE: samples.states[sample_ids].to(device),
+                OBS_ENV_STATE: samples.env_states[sample_ids].to(device),
+                IMAGE_KEY: images,
+            }
+            if third_person_images is not None:
+                head_obs[THIRD_PERSON_IMAGE_KEY] = third_person_images
+            with torch.no_grad():
+                raw_obs[PROGRESS_KEY] = progress_head(head_obs).reshape(
+                    len(sample_ids),
+                    1,
+                )
+        else:
+            raw_obs[PROGRESS_KEY] = samples.progress[sample_ids]
     return raw_obs_to_policy_batch(
         raw_obs,
         device=device,
@@ -948,6 +968,8 @@ def train_bc(
                         device,
                         condition_on_progress=condition_on_progress,
                         image_augment=image_augment,
+                        progress_head=progress_head,
+                        use_predicted_progress=use_predicted_progress,
                     )
                     (
                         l1_loss,
