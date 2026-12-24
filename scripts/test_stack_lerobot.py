@@ -61,9 +61,11 @@ from src.lerobot_stack_act import (
 )
 from src.stack_recap_grpo import StackRecapGRPOTrainer
 from src.stack_referee import (
+    RefereePrediction,
     SequentialRefereeGate,
     VisualReferee,
     progress_to_stage,
+    third_person_stack_geometry,
 )
 from src.stack_chunk_controller import (
     ChunkExecutionConfig,
@@ -998,6 +1000,18 @@ def test_visual_referee_and_sequential_gate() -> None:
     assert prediction.probabilities.shape == (1, 4)
     assert prediction.stage.shape == (1,)
 
+    geometry_image = torch.zeros(1, 3, 32, 32)
+    geometry_image[:, 2, 10, 12:17] = 1.0
+    geometry_image[:, 0, 13, 12:17] = 1.0
+    geometry_image[:, 1, 15, 12:17] = 1.0
+    assert third_person_stack_geometry(geometry_image).item()
+    misaligned_image = geometry_image.clone()
+    misaligned_image[:, :, :, 12:17] = 0.0
+    misaligned_image[:, 2, 10, 2:7] = 1.0
+    misaligned_image[:, 0, 13, 12:17] = 1.0
+    misaligned_image[:, 1, 15, 12:17] = 1.0
+    assert not third_person_stack_geometry(misaligned_image).item()
+
     labels = progress_to_stage(torch.tensor([0.0, 0.3, 0.6, 1.0]))
     assert labels.tolist() == [0, 1, 2, 3]
 
@@ -1016,6 +1030,46 @@ def test_visual_referee_and_sequential_gate() -> None:
     final = gate.update(3, completion_probability=0.95)
     assert final.stage == 3 and final.complete
     assert final.score == 1.0
+
+    # The wrist still showing the final held block must not veto a confident
+    # third-person completion detection.
+    gate = SequentialRefereeGate(
+        confirm_updates=2,
+        completion_threshold=0.99,
+    )
+    gate.update(1)
+    gate.update(1)
+    gate.update(2)
+    gate.update(2)
+    prediction = RefereePrediction(
+        logits=torch.zeros(1, 4),
+        probabilities=torch.tensor([[0.01, 0.01, 0.97, 0.01]]),
+        expected_score=torch.tensor([0.6]),
+        stage=torch.tensor([2]),
+        third_person_geometry_complete=torch.tensor([True]),
+    )
+    assert gate.update(prediction).stage == 2
+    final = gate.update(prediction)
+    assert final.stage == 3 and final.complete
+
+    # A confident completion branch cannot skip the penultimate fused stage.
+    gate = SequentialRefereeGate(
+        confirm_updates=2,
+        completion_threshold=0.9,
+    )
+    gate.update(1)
+    gate.update(1)
+    gate.update(2)
+    gate.update(2)
+    regressed = RefereePrediction(
+        logits=torch.zeros(1, 4),
+        probabilities=torch.tensor([[0.01, 0.97, 0.01, 0.01]]),
+        expected_score=torch.tensor([0.3]),
+        stage=torch.tensor([1]),
+        third_person_geometry_complete=torch.tensor([True]),
+    )
+    assert gate.update(regressed).stage == 2
+    assert not gate.update(regressed).complete
 
 
 def test_wrench_contact_referee_and_lift_gate() -> None:

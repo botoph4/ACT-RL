@@ -3,6 +3,13 @@
 The referee consumes only the wrist and third-person camera images.  It does
 not consume robot state, environment state, cube poses, or simulator progress.
 Supervision comes from explicit stage labels on ``0, 0.3, 0.6, 1.0``.
+
+The fused classifier provides the ordered progress stages.  A dedicated
+third-person completion head verifies stage 1.0 independently of the wrist
+camera, because a policy that has not yet observed completion can keep its
+gripper over the final block.  In that state the wrist image resembles the
+previous 0.6 stage even though the third-person view already contains the full
+tower.
 """
 
 from __future__ import annotations
@@ -37,6 +44,94 @@ def progress_to_stage(progress: torch.Tensor) -> torch.Tensor:
         device=progress.device,
     ).view(1, -1)
     return (progress.view(-1, 1) - scores).abs().argmin(dim=1)
+
+
+def third_person_stack_geometry_evidence(
+    image: torch.Tensor,
+    *,
+    min_color_fraction: float = 0.0012,
+    max_x_spread: float = 0.04,
+    red_green_gap_range: tuple[float, float] = (0.04, 0.075),
+    blue_red_gap_range: tuple[float, float] = (0.07, 0.105),
+) -> dict[str, torch.Tensor]:
+    """Check ordered three-colour vertical alignment in a third-person image.
+
+    This is a vision-only consistency check: it uses only saturated RGB pixels
+    from the fixed third-person camera and does not read simulator state.
+    Coordinates and gaps are normalized by image size, with defaults calibrated
+    for the 128x128 stacking camera.
+    """
+    if image.dtype == torch.uint8:
+        image = image.float() / 255.0
+    else:
+        image = image.float()
+    red, green, blue = image[:, 0], image[:, 1], image[:, 2]
+    masks = (
+        (red > 0.55) & (red > 1.8 * green) & (red > 1.8 * blue),
+        (green > 0.45) & (green > 1.6 * red) & (green > 1.6 * blue),
+        (blue > 0.50) & (blue > 1.8 * red) & (blue > 1.8 * green),
+    )
+    height, width = image.shape[-2:]
+    y_grid = torch.linspace(
+        0.0,
+        1.0,
+        height,
+        dtype=image.dtype,
+        device=image.device,
+    ).view(1, height, 1)
+    x_grid = torch.linspace(
+        0.0,
+        1.0,
+        width,
+        dtype=image.dtype,
+        device=image.device,
+    ).view(1, 1, width)
+    pixel_count = float(height * width)
+    centers_x = []
+    centers_y = []
+    visible = []
+    for mask in masks:
+        count = mask.flatten(1).sum(dim=1).float()
+        mass = mask.float()
+        safe_count = count.clamp_min(1.0)
+        centers_x.append((mass * x_grid).flatten(1).sum(dim=1) / safe_count)
+        centers_y.append((mass * y_grid).flatten(1).sum(dim=1) / safe_count)
+        visible.append(count / pixel_count >= min_color_fraction)
+    red_x, green_x, blue_x = centers_x
+    red_y, green_y, blue_y = centers_y
+    all_visible = visible[0] & visible[1] & visible[2]
+    x_stack = torch.stack(
+        [red_x, green_x, blue_x],
+        dim=1,
+    )
+    aligned = (
+        x_stack.max(dim=1).values - x_stack.min(dim=1).values
+        <= max_x_spread
+    )
+    red_green_gap = green_y - red_y
+    green_blue_gap = red_y - blue_y
+    ordered = (
+        (blue_y < red_y)
+        & (red_y < green_y)
+        & (red_green_gap >= red_green_gap_range[0])
+        & (red_green_gap <= red_green_gap_range[1])
+        & (green_blue_gap >= blue_red_gap_range[0])
+        & (green_blue_gap <= blue_red_gap_range[1])
+    )
+    return {
+        "complete": all_visible & aligned & ordered,
+        "x_spread": x_stack.max(dim=1).values - x_stack.min(dim=1).values,
+        "red_green_gap": red_green_gap,
+        "green_blue_gap": green_blue_gap,
+    }
+
+
+def third_person_stack_geometry(
+    image: torch.Tensor,
+    **kwargs: float | tuple[float, float],
+) -> torch.Tensor:
+    """Return the ordered third-person stacking geometry decision."""
+    return third_person_stack_geometry_evidence(image, **kwargs)["complete"]
 
 
 class VisualReferee(nn.Module):
@@ -113,6 +208,9 @@ class VisualReferee(nn.Module):
             probabilities=probabilities,
             expected_score=score,
             stage=stage,
+            third_person_geometry_complete=third_person_stack_geometry(
+                raw_obs[THIRD_PERSON_IMAGE_KEY]
+            ),
         )
 
 
@@ -122,6 +220,7 @@ class RefereePrediction:
     probabilities: torch.Tensor
     expected_score: torch.Tensor
     stage: torch.Tensor
+    third_person_geometry_complete: torch.Tensor | None = None
 
     @property
     def batch_complete_probability(self) -> torch.Tensor:
@@ -179,12 +278,36 @@ class SequentialRefereeGate:
         :class:`RefereePrediction`.  Jumps and regressions cannot advance the
         confirmed task stage.
         """
+        completion_evidence = (
+            completion_probability >= self.completion_threshold
+        )
         if isinstance(prediction, RefereePrediction):
             predicted_stage = int(prediction.stage[0].item())
-            if predicted_stage == len(REFEREE_STAGE_SCORES) - 1:
-                completion_probability = float(
-                    prediction.batch_complete_probability[0].item()
+            fused_completion_probability = float(
+                prediction.probabilities[0, -1].item()
+            )
+            completion_probability = fused_completion_probability
+            geometry_complete = bool(
+                prediction.third_person_geometry_complete is not None
+                and prediction.third_person_geometry_complete[0].item()
+            )
+            final_stage = len(REFEREE_STAGE_SCORES) - 1
+            if self.current_stage == final_stage - 1:
+                # Completion evidence can come from the fused classifier or
+                # fixed third-person colour geometry.  Geometry remains valid
+                # when the wrist view still resembles the preceding
+                # "holding the blue block" stage.
+                completion_evidence = (
+                    completion_probability >= self.completion_threshold
+                    or geometry_complete
                 )
+                if (
+                    predicted_stage >= final_stage - 1
+                    and completion_evidence
+                ):
+                    predicted_stage = final_stage
+                elif predicted_stage == final_stage:
+                    predicted_stage = final_stage - 1
         else:
             predicted_stage = int(prediction)
 
@@ -193,7 +316,7 @@ class SequentialRefereeGate:
             threshold_ok = (
                 predicted_stage
                 != len(REFEREE_STAGE_SCORES) - 1
-                or completion_probability >= self.completion_threshold
+                or completion_evidence
             )
             if allowed and threshold_ok:
                 if self.pending_stage == predicted_stage:

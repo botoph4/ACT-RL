@@ -177,7 +177,7 @@ def main() -> None:
         "image_size": args.image_size,
         "stage_scores": list(REFEREE_STAGE_SCORES),
         "labels_source": labels_source,
-        "architecture": "dual_camera_vision_only_cnn",
+        "architecture": "dual_camera_vision_only_cnn_with_geometry_check",
         "human_labels": args.labels_json is not None,
     }
     checkpoint_path = args.output / "referee.pt"

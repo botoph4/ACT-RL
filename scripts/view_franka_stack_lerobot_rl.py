@@ -63,6 +63,7 @@ from src.stack_chunk_controller import (
 from src.stack_referee import (
     SequentialRefereeGate,
     load_visual_referee,
+    third_person_stack_geometry_evidence,
 )
 from src.stack_contact_referee import (
     load_wrench_contact_referee,
@@ -149,6 +150,11 @@ def parse_args() -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="stop ACT inference when the referee confirms stage 1.0",
+    )
+    parser.add_argument(
+        "--log-referee",
+        action="store_true",
+        help="print raw visual-referee evidence at every policy update",
     )
     parser.add_argument(
         "--contact-referee-checkpoint",
@@ -562,6 +568,44 @@ def main() -> None:
                             gate_state = referee_gate.update(
                                 referee_prediction
                             )
+                            if args.log_referee:
+                                completion_probability = (
+                                    float(
+                                        referee_prediction
+                                        .batch_complete_probability[0]
+                                        .item()
+                                    )
+                                )
+                                geometry = bool(
+                                    referee_prediction
+                                    .third_person_geometry_complete is not None
+                                    and referee_prediction
+                                    .third_person_geometry_complete[0]
+                                    .item()
+                                )
+                                geometry_evidence = (
+                                    third_person_stack_geometry_evidence(
+                                        head_obs[THIRD_PERSON_IMAGE_KEY]
+                                    )
+                                )
+                                print(
+                                    f"referee step={steps} "
+                                    f"actual={env.progress():.2f} "
+                                    f"raw_stage="
+                                    f"{int(referee_prediction.stage[0])} "
+                                    f"complete_p="
+                                    f"{completion_probability:.4f} "
+                                    f"geometry={geometry} "
+                                    f"geom_x="
+                                    f"{float(geometry_evidence['x_spread'][0]):.4f} "
+                                    f"geom_gaps="
+                                    f"{float(geometry_evidence['red_green_gap'][0]):.4f}/"
+                                    f"{float(geometry_evidence['green_blue_gap'][0]):.4f} "
+                                    f"confirmed={gate_state.stage} "
+                                    f"pending="
+                                    f"{gate_state.pending_stage}/"
+                                    f"{gate_state.pending_updates}"
+                                )
                             predicted_progress = gate_state.score
                             if args.stop_on_referee and gate_state.complete:
                                 referee_stopped = True
