@@ -81,6 +81,14 @@ class StackConfig:
     slots: tuple[tuple[float, float], ...] = ((0.36, 0.13), (0.36, 0.01), (0.48, 0.13))
     slot_jitter: float = 0.003
     randomize: bool = False
+    # Independent workspace sampling for broad initial-pose coverage.  When
+    # enabled, three collision-free positions are sampled first and then
+    # randomly permuted across the green/red/blue blocks.
+    randomize_positions: bool = False
+    position_x_range: tuple[float, float] = (0.34, 0.62)
+    position_y_range: tuple[float, float] = (-0.07, 0.20)
+    min_block_separation: float = 0.095
+    min_stack_clearance: float = 0.090
     # Optional rz/yaw randomization.  New datasets enable this; keeping it
     # false preserves the original fixed-orientation layout for old scripts.
     randomize_yaw: bool = False
@@ -367,20 +375,30 @@ class FrankaStackEnv:
             self.rng = np.random.default_rng(seed)
         self._apply_background()
         self.data.qpos[:] = self.home_qpos
-        # Optionally shuffle which colour occupies which slot and add jitter.
-        # For the BC-vs-RL baseline we keep a fixed, collision-free layout.
-        if self.cfg.randomize:
+        # Optionally sample independent broad workspace positions and randomly
+        # permute which colour occupies each sampled position.  The legacy
+        # fixed-slot mode remains unchanged for comparable benchmarks.
+        if self.cfg.randomize_positions:
+            positions = self._sample_random_positions()
+        elif self.cfg.randomize:
             order = self.rng.permutation(len(self.cfg.slots))
+            positions: list[tuple[float, float]] = []
+            for k in order:
+                sx, sy = self.cfg.slots[int(k)]
+                jx = self.rng.uniform(-self.cfg.slot_jitter, self.cfg.slot_jitter) if self.cfg.randomize else 0.0
+                jy = self.rng.uniform(-self.cfg.slot_jitter, self.cfg.slot_jitter) if self.cfg.randomize else 0.0
+                x = float(sx + jx)
+                y = float(sy + jy)
+                positions.append((x, y))
         else:
             order = list(range(len(self.cfg.slots)))
-        positions: list[tuple[float, float]] = []
-        for k in order:
-            sx, sy = self.cfg.slots[int(k)]
-            jx = self.rng.uniform(-self.cfg.slot_jitter, self.cfg.slot_jitter) if self.cfg.randomize else 0.0
-            jy = self.rng.uniform(-self.cfg.slot_jitter, self.cfg.slot_jitter) if self.cfg.randomize else 0.0
-            x = float(sx + jx)
-            y = float(sy + jy)
-            positions.append((x, y))
+            positions = [
+                (
+                    float(self.cfg.slots[int(k)][0]),
+                    float(self.cfg.slots[int(k)][1]),
+                )
+                for k in order
+            ]
         for name, (x, y) in zip(CUBE_NAMES, positions):
             if self.cfg.randomize_yaw and self.cfg.include_yaw:
                 yaw = float(self.rng.uniform(*self.cfg.yaw_range))
@@ -414,6 +432,47 @@ class FrankaStackEnv:
         self._prev_joint_vel = np.zeros(7, dtype=np.float64)
         self._prev_joint_acc = np.zeros(7, dtype=np.float64)
         return self.observe()
+
+    def _sample_random_positions(self) -> list[tuple[float, float]]:
+        x_low, x_high = self.cfg.position_x_range
+        y_low, y_high = self.cfg.position_y_range
+        if not x_low < x_high or not y_low < y_high:
+            raise ValueError("position ranges must be non-empty")
+        min_separation = float(self.cfg.min_block_separation)
+        stack_xy = np.asarray(self.cfg.stack_xy, dtype=np.float64)
+        min_clearance = float(self.cfg.min_stack_clearance)
+        sampled: list[tuple[float, float]] = []
+        for _ in range(10000):
+            candidate = (
+                float(self.rng.uniform(x_low, x_high)),
+                float(self.rng.uniform(y_low, y_high)),
+            )
+            if (
+                np.linalg.norm(
+                    np.asarray(candidate) - stack_xy
+                )
+                < min_clearance
+            ):
+                continue
+            if any(
+                math.hypot(
+                    candidate[0] - existing[0],
+                    candidate[1] - existing[1],
+                )
+                < min_separation
+                for existing in sampled
+            ):
+                continue
+            sampled.append(candidate)
+            if len(sampled) == len(CUBE_NAMES):
+                break
+        if len(sampled) != len(CUBE_NAMES):
+            raise RuntimeError(
+                "could not sample three non-overlapping block positions"
+            )
+        # Explicitly permute the three sampled locations across colour names.
+        assignment = self.rng.permutation(len(CUBE_NAMES))
+        return [sampled[int(index)] for index in assignment]
 
     def reset_with_block_poses(
         self,

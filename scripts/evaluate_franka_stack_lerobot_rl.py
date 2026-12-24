@@ -101,6 +101,28 @@ def parse_args() -> argparse.Namespace:
         help="override checkpoint training background-randomization setting",
     )
     parser.add_argument(
+        "--randomize-positions",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="override broad workspace position randomization",
+    )
+    parser.add_argument(
+        "--position-x-range",
+        nargs=2,
+        type=float,
+        default=None,
+        metavar=("X_MIN", "X_MAX"),
+    )
+    parser.add_argument(
+        "--position-y-range",
+        nargs=2,
+        type=float,
+        default=None,
+        metavar=("Y_MIN", "Y_MAX"),
+    )
+    parser.add_argument("--min-block-separation", type=float, default=None)
+    parser.add_argument("--min-stack-clearance", type=float, default=None)
+    parser.add_argument(
         "--randomize-yaw",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -199,8 +221,35 @@ def main() -> None:
         if args.prefix_conditioning is not None
         else bool(bundle.get("prefix_conditioning", False))
     )
+    checkpoint_config = bundle["checkpoint"].get("config", {})
+    randomize_positions = (
+        bool(checkpoint_config.get("randomize_positions", False))
+        if args.randomize_positions is None
+        else bool(args.randomize_positions)
+    )
     cfg = StackConfig(
         randomize=args.randomize,
+        randomize_positions=randomize_positions,
+        position_x_range=tuple(
+            args.position_x_range
+            if args.position_x_range is not None
+            else checkpoint_config.get("position_x_range", (0.34, 0.62))
+        ),
+        position_y_range=tuple(
+            args.position_y_range
+            if args.position_y_range is not None
+            else checkpoint_config.get("position_y_range", (-0.07, 0.20))
+        ),
+        min_block_separation=float(
+            args.min_block_separation
+            if args.min_block_separation is not None
+            else checkpoint_config.get("min_block_separation", 0.095)
+        ),
+        min_stack_clearance=float(
+            args.min_stack_clearance
+            if args.min_stack_clearance is not None
+            else checkpoint_config.get("min_stack_clearance", 0.090)
+        ),
         randomize_yaw=args.randomize_yaw and bundle["include_yaw"],
         include_yaw=bundle["include_yaw"],
         include_block_state=bundle["env_state_dim"] >= 16,

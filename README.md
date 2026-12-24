@@ -87,6 +87,8 @@ LeRobot 腕部相机 stack 路线现默认使用 `chunk_size=16`、`exec_horizon
 [双视角无接触 ACT 的闭环 DAgger](docs/franka_stack_dagger.md)。
 在浏览器中手动指定绿/红/蓝方块初始 `x/y/yaw` 并点击 Run 启动 ACT 推理，见
 [手动场景网页 UI](docs/franka_stack_dagger.md#手动摆放并运行网页-ui)。
+宽工作空间位置、随机颜色空间排列以及无显式顺序条件的 ACT 混合训练见
+[宽工作空间与随机颜色排列](docs/franka_random_positions.md)。
 
 ```bash
 # 1. 采集完整示教（40 Hz，关节角 + 腕部相机 + progress）

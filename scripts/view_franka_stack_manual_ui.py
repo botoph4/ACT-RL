@@ -13,7 +13,7 @@ Run locally (no mjpython or extra web framework is required)::
       --project /Users/xingchenli/Documents/dev/lerobot-v0.7 \
       --with mujoco \
       python scripts/view_franka_stack_manual_ui.py \
-      --checkpoint results/franka/stack_force_close_500/act_bc_no_contact_dagger/best_checkpoint.pt
+      --checkpoint results/franka/stack_force_mixed_1500/act_bc_mixed_1500_ft2/checkpoint.pt
 """
 
 from __future__ import annotations
@@ -97,8 +97,8 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=(
             ROOT
-            / "results/franka/stack_force_close_500/"
-            "act_bc_no_contact_dagger/best_checkpoint.pt"
+            / "results/franka/stack_force_mixed_1500/"
+            "act_bc_mixed_1500_ft2/checkpoint.pt"
         ),
     )
     parser.add_argument("--device", default="cpu", choices=["cpu", "mps", "cuda"])

@@ -81,6 +81,11 @@ def rl_config_from_args(
 ) -> StackConfig:
     return StackConfig(
         randomize=args.randomize,
+        randomize_positions=args.randomize_positions,
+        position_x_range=tuple(float(value) for value in args.position_x_range),
+        position_y_range=tuple(float(value) for value in args.position_y_range),
+        min_block_separation=float(args.min_block_separation),
+        min_stack_clearance=float(args.min_stack_clearance),
         randomize_yaw=args.randomize_yaw,
         include_yaw=True,
         require_grasp_alignment=True,
@@ -144,6 +149,28 @@ def parse_args() -> argparse.Namespace:
         default=False,
         help="randomize floor/background colour per episode",
     )
+    parser.add_argument(
+        "--randomize-positions",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="sample independent broad workspace positions and permute colours",
+    )
+    parser.add_argument(
+        "--position-x-range",
+        nargs=2,
+        type=float,
+        default=(0.34, 0.62),
+        metavar=("X_MIN", "X_MAX"),
+    )
+    parser.add_argument(
+        "--position-y-range",
+        nargs=2,
+        type=float,
+        default=(-0.07, 0.20),
+        metavar=("Y_MIN", "Y_MAX"),
+    )
+    parser.add_argument("--min-block-separation", type=float, default=0.095)
+    parser.add_argument("--min-stack-clearance", type=float, default=0.090)
     parser.add_argument(
         "--image-augment",
         action=argparse.BooleanOptionalAction,
@@ -560,6 +587,19 @@ def main() -> None:
                     "grasp_mode": args.grasp_mode,
                     "condition_on_progress": args.condition_on_progress,
                     "randomize_background": args.randomize_background,
+                    "randomize_positions": args.randomize_positions,
+                    "position_x_range": [
+                        float(value) for value in args.position_x_range
+                    ],
+                    "position_y_range": [
+                        float(value) for value in args.position_y_range
+                    ],
+                    "min_block_separation": float(
+                        args.min_block_separation
+                    ),
+                    "min_stack_clearance": float(
+                        args.min_stack_clearance
+                    ),
                     "image_augment": args.image_augment,
                     "image_augment_config": (
                         image_augment_config.to_dict()
@@ -641,6 +681,15 @@ def main() -> None:
             "grasp_mode": args.grasp_mode,
             "condition_on_progress": args.condition_on_progress,
             "randomize_background": args.randomize_background,
+            "randomize_positions": args.randomize_positions,
+            "position_x_range": [
+                float(value) for value in args.position_x_range
+            ],
+            "position_y_range": [
+                float(value) for value in args.position_y_range
+            ],
+            "min_block_separation": float(args.min_block_separation),
+            "min_stack_clearance": float(args.min_stack_clearance),
             "image_augment": args.image_augment,
             "image_augment_config": (
                 image_augment_config.to_dict()

@@ -89,6 +89,28 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--learning-rate", type=float, default=1e-4)
     parser.add_argument("--critical-weight", type=float, default=8.0)
+    parser.add_argument(
+        "--randomize-positions",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="override broad position randomization stored in the checkpoint",
+    )
+    parser.add_argument(
+        "--position-x-range",
+        nargs=2,
+        type=float,
+        default=None,
+        metavar=("X_MIN", "X_MAX"),
+    )
+    parser.add_argument(
+        "--position-y-range",
+        nargs=2,
+        type=float,
+        default=None,
+        metavar=("Y_MIN", "Y_MAX"),
+    )
+    parser.add_argument("--min-block-separation", type=float, default=None)
+    parser.add_argument("--min-stack-clearance", type=float, default=None)
     parser.add_argument("--neighbors", type=int, default=3)
     parser.add_argument("--max-neighbor-distance", type=float, default=2.5)
     parser.add_argument("--recovery-steps", type=int, default=80)
@@ -341,6 +363,21 @@ def stack_config_from_checkpoint(
     env_dim = int(checkpoint_config.get("env_state_dim", 7))
     return StackConfig(
         randomize=True,
+        randomize_positions=bool(
+            checkpoint_config.get("randomize_positions", False)
+        ),
+        position_x_range=tuple(
+            checkpoint_config.get("position_x_range", (0.34, 0.62))
+        ),
+        position_y_range=tuple(
+            checkpoint_config.get("position_y_range", (-0.07, 0.20))
+        ),
+        min_block_separation=float(
+            checkpoint_config.get("min_block_separation", 0.095)
+        ),
+        min_stack_clearance=float(
+            checkpoint_config.get("min_stack_clearance", 0.090)
+        ),
         randomize_yaw=include_yaw,
         include_yaw=include_yaw,
         include_block_state=env_dim >= 16,
@@ -815,6 +852,28 @@ def main() -> None:
         map_location="cpu",
     )
     checkpoint_config = initial_checkpoint.get("config", {})
+    checkpoint_config = dict(checkpoint_config)
+    if args.randomize_positions is not None:
+        checkpoint_config["randomize_positions"] = bool(
+            args.randomize_positions
+        )
+    if args.position_x_range is not None:
+        checkpoint_config["position_x_range"] = [
+            float(value) for value in args.position_x_range
+        ]
+    if args.position_y_range is not None:
+        checkpoint_config["position_y_range"] = [
+            float(value) for value in args.position_y_range
+        ]
+    if args.min_block_separation is not None:
+        checkpoint_config["min_block_separation"] = float(
+            args.min_block_separation
+        )
+    if args.min_stack_clearance is not None:
+        checkpoint_config["min_stack_clearance"] = float(
+            args.min_stack_clearance
+        )
+    initial_checkpoint["config"] = checkpoint_config
     checkpoint_chunk = int(checkpoint_config.get("chunk_size", CHUNK))
     checkpoint_exec = int(checkpoint_config.get("exec_horizon", EXEC))
     if checkpoint_chunk != CHUNK:

@@ -195,6 +195,31 @@ def parse_args() -> argparse.Namespace:
         help="shuffle block slots and add jitter for every full-task episode",
     )
     parser.add_argument(
+        "--randomize-positions",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "sample three independent collision-free workspace positions "
+            "and randomly permute them across the block colours"
+        ),
+    )
+    parser.add_argument(
+        "--position-x-range",
+        nargs=2,
+        type=float,
+        default=(0.34, 0.62),
+        metavar=("X_MIN", "X_MAX"),
+    )
+    parser.add_argument(
+        "--position-y-range",
+        nargs=2,
+        type=float,
+        default=(-0.07, 0.20),
+        metavar=("Y_MIN", "Y_MAX"),
+    )
+    parser.add_argument("--min-block-separation", type=float, default=0.095)
+    parser.add_argument("--min-stack-clearance", type=float, default=0.090)
+    parser.add_argument(
         "--randomize-yaw",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -260,6 +285,11 @@ def main() -> None:
 
     cfg = StackConfig(
         randomize=args.randomize,
+        randomize_positions=args.randomize_positions,
+        position_x_range=tuple(float(value) for value in args.position_x_range),
+        position_y_range=tuple(float(value) for value in args.position_y_range),
+        min_block_separation=args.min_block_separation,
+        min_stack_clearance=args.min_stack_clearance,
         randomize_yaw=args.randomize_yaw,
         randomize_background=args.randomize_background,
         include_block_state=args.include_block_state,
@@ -442,7 +472,7 @@ def main() -> None:
                 f"{tuple(third_image.shape)}"
             )
 
-    preview_path = output.parent / "wrist_preview.png"
+    preview_path = output / "wrist_preview.png"
     ordered_preview = [
         preview_frames[i]
         for i, p in enumerate(preview_targets)
@@ -467,6 +497,11 @@ def main() -> None:
         "third_person_camera_fovy": THIRD_PERSON_CAMERA_FOVY,
         "grasp_mode": cfg.grasp_mode,
         "randomize": args.randomize,
+        "randomize_positions": args.randomize_positions,
+        "position_x_range": [float(value) for value in args.position_x_range],
+        "position_y_range": [float(value) for value in args.position_y_range],
+        "min_block_separation": float(args.min_block_separation),
+        "min_stack_clearance": float(args.min_stack_clearance),
         "randomize_yaw": args.randomize_yaw,
         "randomize_background": args.randomize_background,
         "include_block_state": args.include_block_state,
@@ -504,7 +539,7 @@ def main() -> None:
         "preview": str(preview_path),
         "elapsed_s": time.time() - started,
     }
-    (output.parent / "record_summary.json").write_text(
+    (output / "record_summary.json").write_text(
         json.dumps(summary, indent=2, ensure_ascii=False)
     )
     print(json.dumps(summary, indent=2, ensure_ascii=False))

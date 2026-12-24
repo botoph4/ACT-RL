@@ -396,6 +396,56 @@ def test_manual_block_pose_ui_validation() -> None:
         raise AssertionError("overlapping manual poses must be rejected")
 
 
+def test_broad_random_block_distribution() -> None:
+    cfg = StackConfig(
+        randomize=True,
+        randomize_positions=True,
+        position_x_range=(0.34, 0.62),
+        position_y_range=(-0.07, 0.20),
+        min_block_separation=0.095,
+        min_stack_clearance=0.090,
+        randomize_yaw=True,
+        include_yaw=True,
+        include_block_state=False,
+    )
+    env = FrankaStackEnv(cfg, seed=0)
+    permutations: set[tuple[str, ...]] = set()
+    for seed in range(60):
+        env.reset(seed=seed)
+        positions = {
+            name: env.cube_pos(name)[:2].copy() for name in CUBE_NAMES
+        }
+        for name, position in positions.items():
+            assert 0.335 <= position[0] <= 0.625, (seed, name, position)
+            assert -0.075 <= position[1] <= 0.205, (seed, name, position)
+            assert (
+                np.linalg.norm(
+                    position - np.asarray(cfg.stack_xy)
+                )
+                >= cfg.min_stack_clearance - 0.005
+            )
+        names = list(CUBE_NAMES)
+        for i, first in enumerate(names):
+            for second in names[i + 1 :]:
+                assert (
+                    np.linalg.norm(
+                        positions[first] - positions[second]
+                    )
+                    >= cfg.min_block_separation - 0.005
+                )
+        spatial_order = tuple(
+            sorted(
+                names,
+                key=lambda name: (
+                    float(positions[name][0]),
+                    float(positions[name][1]),
+                ),
+            )
+        )
+        permutations.add(spatial_order)
+    assert len(permutations) == 6
+
+
 def test_dual_view_progress_head_and_act(
     image: np.ndarray,
     obs: np.ndarray,
@@ -1322,6 +1372,8 @@ def main() -> None:
     print("PASS 7-D observable environment state without block xyz/yaw")
     test_manual_block_pose_ui_validation()
     print("PASS manual block placement and UI pose validation")
+    test_broad_random_block_distribution()
+    print("PASS broad workspace randomization and all colour permutations")
     dataset_root = test_lerobot_roundtrip(image, obs, actions)
     print("PASS LeRobot 0.7 dataset round-trip / chunk loader")
     test_dual_view_progress_head_and_act(image, obs, actions)
