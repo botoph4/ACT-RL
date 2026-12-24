@@ -163,6 +163,12 @@ def parse_args() -> argparse.Namespace:
         help="frozen wrench TCN whose two predictions become ACT state inputs",
     )
     parser.add_argument(
+        "--contact-observation",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="append contact/lift_ready from the wrench referee to ACT state",
+    )
+    parser.add_argument(
         "--prefix-conditioning",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -390,12 +396,20 @@ def main() -> None:
             "added frozen contact referee predictions to ACT state: "
             f"{args.contact_referee_checkpoint}"
         )
-    elif data.contact is not None and data.lift_ready is not None:
+    elif (
+        args.contact_observation
+        and data.contact is not None
+        and data.lift_ready is not None
+    ):
         raise ValueError(
             "dataset contains contact/lift_ready labels; pass "
             "--contact-referee-checkpoint so ACT training and inference use "
             "the same two state features"
         )
+    elif not args.contact_observation:
+        data.contact = None
+        data.lift_ready = None
+        print("contact observation disabled: training an 8-D ACT state")
     robot_state_dim = ROBOT_STATE_DIM + (2 if contact_observation else 0)
     env_state_dim = int(data.env_states.shape[1])
     progress_use_env_state = (
