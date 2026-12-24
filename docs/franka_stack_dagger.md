@@ -100,9 +100,10 @@ results/franka/stack_force_close_500/act_bc_no_contact_dagger/
 
 `scripts/view_franka_stack_manual_ui.py` 提供浏览器控制页面，不依赖 Gradio
 或 Flask。页面同时显示 MuJoCo 主场景、腕部相机和第三视角相机。三块方块的
-初始位置分别以 `x / y / yaw` 输入（米和角度），可以点击 **Preview** 仅摆放，
-或直接点击 **Run** 摆放后开始当前最佳 DAgger 模型推理；**Stop** 可中断当前
-episode。
+初始位置分别以 `x / y / yaw` 数字框和滑杆输入（米和角度）。修改数字或拖动
+滑杆后约 100ms 防抖自动应用并刷新三路 MuJoCo 画面，默认渲染 20 fps；也可以
+点击 **Preview** 仅摆放，或直接点击 **Run** 摆放后开始当前最佳 DAgger 模型
+推理；**Stop** 可中断当前 episode。推理运行期间输入会锁定，完成后恢复可编辑。
 
 ```bash
 cd /Users/xingchenli/Documents/dev/ACT-RL

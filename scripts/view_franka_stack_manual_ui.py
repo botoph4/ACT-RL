@@ -80,8 +80,8 @@ from src.stack_chunk_controller import (
 
 DEFAULT_POSES = {
     "green_box": (0.36, 0.13, 0.0),
-    "red_box": (0.36, 0.01, 45.0),
-    "blue_box": (0.48, 0.13, -30.0),
+    "red_box": (0.36, 0.01, math.radians(45.0)),
+    "blue_box": (0.48, 0.13, math.radians(-30.0)),
 }
 BLOCK_LABELS = {
     "green_box": "Green",
@@ -105,7 +105,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=7860)
     parser.add_argument("--fps", type=float, default=40.0)
-    parser.add_argument("--render-fps", type=float, default=12.0)
+    parser.add_argument("--render-fps", type=float, default=20.0)
     parser.add_argument(
         "--open-browser",
         action=argparse.BooleanOptionalAction,
@@ -236,6 +236,7 @@ class ManualSimulation:
             "actual_progress": float(self.env.progress()),
             "predicted_progress": None,
             "success": False,
+            "blocks": self._block_pose_status(),
         }
 
         self.scene_renderer = mujoco.Renderer(
@@ -270,6 +271,16 @@ class ManualSimulation:
         self.scene_camera.distance = 1.35
         self.scene_camera.azimuth = 135.0
         self.scene_camera.elevation = -20.0
+
+    def _block_pose_status(self) -> dict[str, dict[str, float]]:
+        return {
+            name: {
+                "x": float(self.env.cube_pos(name)[0]),
+                "y": float(self.env.cube_pos(name)[1]),
+                "yaw": float(math.degrees(self.env.block_yaw(name))),
+            }
+            for name in CUBE_NAMES
+        }
 
     def get_frame(self, kind: str) -> bytes | None:
         with self.lock:
@@ -384,6 +395,7 @@ class ManualSimulation:
                             "actual_progress": float(self.env.progress()),
                             "predicted_progress": predicted_progress,
                             "success": False,
+                            "blocks": self._block_pose_status(),
                         }
                 except Exception as exc:
                     traceback.print_exc()
@@ -410,6 +422,7 @@ class ManualSimulation:
                             "actual_progress": float(self.env.progress()),
                             "predicted_progress": None,
                             "success": False,
+                            "blocks": self._block_pose_status(),
                         }
                 except Exception as exc:
                     with self.lock:
@@ -615,6 +628,8 @@ INDEX_HTML = r"""<!doctype html>
     .grid { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; }
     label { display:block; color:var(--muted); font-size:12px; margin-bottom:4px; }
     input { width:100%; background:#0e131b; border:1px solid var(--line); color:var(--text); border-radius:7px; padding:8px 9px; }
+    input[type="range"] { appearance:none; height:5px; padding:0; margin:8px 0 2px; background:#263243; border:0; accent-color:var(--accent); cursor:grab; }
+    input[type="range"]:active { cursor:grabbing; }
     .buttons { display:flex; gap:8px; margin-top:6px; }
     button { border:0; border-radius:8px; padding:10px 16px; font-weight:700; cursor:pointer; }
     button:disabled { opacity:.45; cursor:not-allowed; }
@@ -677,8 +692,31 @@ for (const [name, cfg] of Object.entries(defaults)) {
       <div><label>X (m)</label><input id="${name}_x" type="number" step="0.001" value="${cfg.x}"></div>
       <div><label>Y (m)</label><input id="${name}_y" type="number" step="0.001" value="${cfg.y}"></div>
       <div><label>Yaw (deg)</label><input id="${name}_yaw" type="number" step="1" value="${cfg.yaw}"></div>
-    </div>`;
+    </div>
+    <input id="${name}_x_range" type="range" min="0.28" max="0.72" step="0.002" value="${cfg.x}">
+    <input id="${name}_y_range" type="range" min="-0.18" max="0.30" step="0.002" value="${cfg.y}">
+    <input id="${name}_yaw_range" type="range" min="-180" max="180" step="1" value="${cfg.yaw}">`;
   root.appendChild(card);
+}
+let previewTimer = null;
+let previewInFlight = false;
+let previewQueued = false;
+const allInputs = [];
+for (const name of Object.keys(defaults)) {
+  for (const field of ["x", "y", "yaw"]) {
+    const number = document.getElementById(`${name}_${field}`);
+    const range = document.getElementById(`${name}_${field}_range`);
+    allInputs.push(number, range);
+    range.addEventListener("input", () => {
+      number.value = range.value;
+      schedulePreview();
+    });
+    number.addEventListener("input", () => {
+      if (number.value === "" || !Number.isFinite(Number(number.value))) return;
+      range.value = number.value;
+      schedulePreview();
+    });
+  }
 }
 function collect() {
   const blocks = {};
@@ -690,6 +728,33 @@ function collect() {
     };
   }
   return {blocks};
+}
+async function sendPreview() {
+  if (previewInFlight) {
+    previewQueued = true;
+    return;
+  }
+  previewInFlight = true;
+  try {
+    const response = await fetch("/api/preview", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify(collect())
+    });
+    const data = await response.json();
+    if (!response.ok) setMessage(data.error || "Preview failed");
+  } catch (err) {
+    setMessage(String(err));
+  } finally {
+    previewInFlight = false;
+    if (previewQueued) {
+      previewQueued = false;
+      schedulePreview(20);
+    }
+  }
+}
+function schedulePreview(delay = 100) {
+  clearTimeout(previewTimer);
+  previewTimer = setTimeout(sendPreview, delay);
 }
 async function post(path) {
   setMessage("");
@@ -703,7 +768,10 @@ async function post(path) {
   } catch (err) { setMessage(String(err)); }
 }
 function setMessage(text) { document.getElementById("message").textContent = text; }
-document.getElementById("run").onclick = () => post("/api/run");
+document.getElementById("run").onclick = () => {
+  clearTimeout(previewTimer);
+  post("/api/run");
+};
 document.getElementById("preview").onclick = () => post("/api/preview");
 document.getElementById("stop").onclick = () => post("/api/stop");
 async function refresh() {
@@ -721,6 +789,7 @@ async function refresh() {
     document.getElementById("run").disabled = running;
     document.getElementById("preview").disabled = running;
     document.getElementById("stop").disabled = !running;
+    for (const input of allInputs) input.disabled = running;
   } catch (_) {}
 }
 refresh(); setInterval(refresh, 250);
@@ -754,6 +823,7 @@ class UIHandler(BaseHTTPRequestHandler):
             body = INDEX_HTML.encode("utf-8")
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
