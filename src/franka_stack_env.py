@@ -415,6 +415,63 @@ class FrankaStackEnv:
         self._prev_joint_acc = np.zeros(7, dtype=np.float64)
         return self.observe()
 
+    def reset_with_block_poses(
+        self,
+        poses: dict[str, tuple[float, float, float]],
+        *,
+        seed: int | None = None,
+    ) -> np.ndarray:
+        """Reset the arm, then place all three blocks at explicit table poses.
+
+        ``poses`` maps each block name to ``(x, y, yaw_rad)``.  The blocks are
+        settled against the table before control starts; this is intended for
+        interactive scene specification and evaluation, not for training data.
+        """
+        unknown = set(poses) - set(CUBE_NAMES)
+        missing = set(CUBE_NAMES) - set(poses)
+        if unknown or missing:
+            raise ValueError(
+                f"block pose keys must be {CUBE_NAMES}; "
+                f"unknown={sorted(unknown)}, missing={sorted(missing)}"
+            )
+        self.reset(seed)
+        for name in CUBE_NAMES:
+            x, y, yaw = (float(value) for value in poses[name])
+            if not np.isfinite([x, y, yaw]).all():
+                raise ValueError(f"{name} pose contains a non-finite value")
+            quat = np.array(
+                [math.cos(0.5 * yaw), 0.0, 0.0, math.sin(0.5 * yaw)],
+                dtype=np.float64,
+            )
+            qadr = self._cube_qposadr[name]
+            self.data.qpos[qadr : qadr + 3] = [
+                x,
+                y,
+                self.cfg.block_half[2],
+            ]
+            self.data.qpos[qadr + 3 : qadr + 7] = quat
+        self.data.qvel[:] = 0.0
+        self.data.qfrc_applied[:] = 0.0
+        self.data.ctrl[:] = self.home_ctrl
+        self._grasped_name = None
+        self._grasp_rel_pos = None
+        self._grasp_rel_mat = None
+        self._contact_streak = {name: 0 for name in CUBE_NAMES}
+        self.t = 0
+        self._stack_steps = 0
+        for _ in range(50):
+            mujoco.mj_step(self.model, self.data)
+        self.last_action = self.home_ctrl.astype(np.float32).copy()
+        self.last_info = {}
+        self._last_progress = self.progress()
+        self._prev_qpos = self.data.qpos[0:7].copy()
+        self._prev_dq = np.zeros(7, dtype=np.float64)
+        self._prev_cmd_vel = np.zeros(8, dtype=np.float64)
+        self._prev_cmd_acc = np.zeros(8, dtype=np.float64)
+        self._prev_joint_vel = np.zeros(7, dtype=np.float64)
+        self._prev_joint_acc = np.zeros(7, dtype=np.float64)
+        return self.observe()
+
     def _apply_background(
         self,
         color: tuple[float, float, float, float] | None = None,

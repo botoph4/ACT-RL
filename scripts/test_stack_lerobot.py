@@ -351,6 +351,51 @@ def test_observable_environment_state() -> None:
     )
 
 
+def test_manual_block_pose_ui_validation() -> None:
+    env = FrankaStackEnv(
+        StackConfig(
+            randomize=False,
+            randomize_yaw=False,
+            include_yaw=True,
+            include_block_state=False,
+        ),
+        seed=0,
+    )
+    poses = {
+        "green_box": (0.36, 0.13, 0.0),
+        "red_box": (0.36, 0.01, np.pi / 4.0),
+        "blue_box": (0.48, 0.13, -np.pi / 6.0),
+    }
+    observation = env.reset_with_block_poses(poses, seed=17)
+    assert observation.shape == (15,)
+    for name, (x, y, yaw) in poses.items():
+        assert np.linalg.norm(env.cube_pos(name)[:2] - [x, y]) < 0.01
+        assert abs(env.cube_pos(name)[2] - env.cfg.block_half[2]) < 0.005
+        error = (env.block_yaw(name) - yaw + np.pi / 4.0) % (
+            np.pi / 2.0
+        ) - np.pi / 4.0
+        assert abs(error) < np.deg2rad(3.0)
+
+    from scripts.view_franka_stack_manual_ui import parse_manual_poses
+
+    payload = {
+        "blocks": {
+            "green_box": {"x": 0.36, "y": 0.13, "yaw": 0.0},
+            "red_box": {"x": 0.36, "y": 0.01, "yaw": 45.0},
+            "blue_box": {"x": 0.48, "y": 0.13, "yaw": -30.0},
+        }
+    }
+    parsed = parse_manual_poses(payload)
+    assert abs(parsed["red_box"][2] - np.deg2rad(45.0)) < 1e-9
+    payload["blocks"]["blue_box"].update({"x": 0.36, "y": 0.02})
+    try:
+        parse_manual_poses(payload)
+    except ValueError as exc:
+        assert "apart" in str(exc)
+    else:
+        raise AssertionError("overlapping manual poses must be rejected")
+
+
 def test_dual_view_progress_head_and_act(
     image: np.ndarray,
     obs: np.ndarray,
@@ -1275,6 +1320,8 @@ def main() -> None:
     print("PASS runtime wrist/third-person camera injection")
     test_observable_environment_state()
     print("PASS 7-D observable environment state without block xyz/yaw")
+    test_manual_block_pose_ui_validation()
+    print("PASS manual block placement and UI pose validation")
     dataset_root = test_lerobot_roundtrip(image, obs, actions)
     print("PASS LeRobot 0.7 dataset round-trip / chunk loader")
     test_dual_view_progress_head_and_act(image, obs, actions)

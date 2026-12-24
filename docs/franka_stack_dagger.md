@@ -96,6 +96,36 @@ results/franka/stack_force_close_500/act_bc_no_contact_dagger/
   eval_seed7000_100.json
 ```
 
+## 手动摆放并运行网页 UI
+
+`scripts/view_franka_stack_manual_ui.py` 提供浏览器控制页面，不依赖 Gradio
+或 Flask。页面同时显示 MuJoCo 主场景、腕部相机和第三视角相机。三块方块的
+初始位置分别以 `x / y / yaw` 输入（米和角度），可以点击 **Preview** 仅摆放，
+或直接点击 **Run** 摆放后开始当前最佳 DAgger 模型推理；**Stop** 可中断当前
+episode。
+
+```bash
+cd /Users/xingchenli/Documents/dev/ACT-RL
+
+OMP_NUM_THREADS=1 KMP_DUPLICATE_LIB_OK=TRUE \
+uv run --offline \
+  --project /Users/xingchenli/Documents/dev/lerobot-v0.7 \
+  --with mujoco \
+  python scripts/view_franka_stack_manual_ui.py \
+  --checkpoint results/franka/stack_force_close_500/act_bc_no_contact_dagger/best_checkpoint.pt
+```
+
+默认打开 `http://127.0.0.1:7860`。页面输入范围：
+
+- `x`：`0.28–0.72 m`
+- `y`：`-0.18–0.30 m`
+- `yaw`：`-180–180°`
+- 两方块中心距离至少 `0.050 m`
+
+点击 Run 后，页面状态会实时显示 `step`、环境 progress、视觉 progress head
+预测值和是否成功。方块摆放在当前物理场景中沉降 50 个物理步后开始控制，
+方块目标堆叠位置仍为仿真配置中的 `(0.54, 0.02) m`。
+
 ## 重新运行
 
 ```bash
