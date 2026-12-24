@@ -17,6 +17,7 @@ from __future__ import annotations
 import copy
 import math
 import os
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,7 @@ from torch.distributions import Normal
 
 from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
+from lerobot.datasets.video_utils import decode_video_frames
 from lerobot.policies.act.configuration_act import ACTConfig
 from lerobot.policies.act.modeling_act import ACTPolicy
 from lerobot.utils.constants import ACTION, OBS_ENV_STATE, OBS_IMAGES, OBS_STATE
@@ -305,7 +307,16 @@ def load_stack_dataset(
     image_size: int = 64,
     episode_limit: int | None = None,
 ) -> StackDatasetArrays:
-    """Load the LeRobot 0.7 dataset once and build per-frame action chunks."""
+    """Load the LeRobot 0.7 dataset once and build per-frame action chunks.
+
+    Tabular columns are read from the Arrow dataset in one shot.  Each video
+    segment is decoded once per episode instead of once per frame: the public
+    ``LeRobotDataset.__getitem__`` decoder seeks and opens the H.264 stream for
+    every row, which turns a sequential 500-episode load into hundreds of
+    thousands of redundant seeks.  Both paths use the same LeRobot video
+    decoder and timestamp convention, and decoding is parallelized across
+    independent episode/camera segments.
+    """
     ds = LeRobotDataset(repo_id=repo_id, root=str(root))
     missing = [
         key
@@ -319,126 +330,172 @@ def load_stack_dataset(
     has_contact = CONTACT_KEY in ds.meta.features
     has_lift_ready = LIFT_READY_KEY in ds.meta.features
 
-    ep_states, ep_envs, ep_images, ep_progress, ep_actions, lengths = [], [], [], [], [], []
-    ep_third_person: list[torch.Tensor] = []
-    ep_wrench: list[torch.Tensor] = []
-    ep_contact: list[torch.Tensor] = []
-    ep_lift_ready: list[torch.Tensor] = []
-    current_episode: int | None = None
-    current: dict[str, list[torch.Tensor]] = {
-        "state": [],
-        "env": [],
-        "image": [],
-        "third_person_image": [],
-        "wrench": [],
-        "contact": [],
-        "lift_ready": [],
-        "progress": [],
-        "action": [],
-    }
-
-    def image_to_u8(item: dict[str, Any], key: str) -> torch.Tensor:
-        img = item[key].detach().cpu().float()
-        if tuple(img.shape[-2:]) != (image_size, image_size):
-            img = F.interpolate(
-                img.unsqueeze(0),
-                size=(image_size, image_size),
-                mode="bilinear",
-                align_corners=False,
-            ).squeeze(0)
-        return (img.clamp(0.0, 1.0) * 255.0).round().to(torch.uint8)
-
-    def flush_episode() -> None:
-        nonlocal current_episode, current
-        if current_episode is None or not current["state"]:
-            return
-        ep_states.append(torch.stack(current["state"]))
-        ep_envs.append(torch.stack(current["env"]))
-        ep_images.append(torch.stack(current["image"]))
-        if has_third_person:
-            ep_third_person.append(
-                torch.stack(current["third_person_image"])
-            )
-        if has_wrench:
-            ep_wrench.append(torch.stack(current["wrench"]))
-        if has_contact:
-            ep_contact.append(torch.stack(current["contact"]))
-        if has_lift_ready:
-            ep_lift_ready.append(torch.stack(current["lift_ready"]))
-        ep_progress.append(torch.stack(current["progress"]))
-        ep_actions.append(torch.stack(current["action"]))
-        lengths.append(len(current["state"]))
-        current = {
-            "state": [],
-            "env": [],
-            "image": [],
-            "third_person_image": [],
-            "wrench": [],
-            "contact": [],
-            "lift_ready": [],
-            "progress": [],
-            "action": [],
-        }
-        current_episode = None
-
-    for i in range(len(ds)):
-        item = ds[i]
-        episode = int(item["episode_index"].item())
-        if episode_limit is not None and episode >= episode_limit:
-            break
-        if current_episode is None:
-            current_episode = episode
-        elif episode != current_episode:
-            flush_episode()
-            current_episode = episode
-        img_u8 = image_to_u8(item, IMAGE_KEY)
-
-        current["state"].append(item[OBS_STATE].detach().cpu().float())
-        current["env"].append(item[OBS_ENV_STATE].detach().cpu().float())
-        current["image"].append(img_u8)
-        if has_third_person:
-            current["third_person_image"].append(
-                image_to_u8(item, THIRD_PERSON_IMAGE_KEY)
-            )
-        if has_wrench:
-            current["wrench"].append(
-                item[WRENCH_KEY].detach().cpu().float().reshape(6)
-            )
-        if has_contact:
-            current["contact"].append(
-                item[CONTACT_KEY].detach().cpu().float().reshape(1)
-            )
-        if has_lift_ready:
-            current["lift_ready"].append(
-                item[LIFT_READY_KEY].detach().cpu().float().reshape(1)
-            )
-        current["progress"].append(
-            item[PROGRESS_KEY].detach().cpu().float().reshape(1)
-        )
-        current["action"].append(item[ACTION].detach().cpu().float())
-
-    flush_episode()
-    if not lengths:
+    tabular_keys = [
+        key
+        for key in ds.hf_dataset.column_names
+        if key not in ds.meta.video_keys
+    ]
+    tabular = ds.hf_dataset.select_columns(tabular_keys).with_format("torch")[:]
+    total_rows = len(tabular["episode_index"])
+    if total_rows == 0:
         raise ValueError(f"No frames found in dataset {root}")
 
-    states = torch.cat(ep_states)
-    env_states = torch.cat(ep_envs)
-    images = torch.cat(ep_images)
-    # Drop the per-episode cache before allocating the second view's concatenated
-    # tensor; otherwise the loader briefly holds three full image copies.
-    ep_images.clear()
-    third_person_images = (
-        torch.cat(ep_third_person) if has_third_person else None
+    if episode_limit is not None:
+        episode_column = tabular["episode_index"]
+        keep = episode_column < int(episode_limit)
+        cutoff = int(keep.sum().item())
+        if cutoff and not bool(keep[:cutoff].all()):
+            raise ValueError("LeRobot rows must be ordered by episode")
+        if cutoff != total_rows:
+            tabular = {key: value[:cutoff] for key, value in tabular.items()}
+            total_rows = cutoff
+    if total_rows == 0:
+        raise ValueError(f"No frames found in dataset {root}")
+
+    episode_column = tabular["episode_index"].to(torch.long)
+    unique_episodes, counts = torch.unique_consecutive(
+        episode_column,
+        return_counts=True,
     )
-    ep_third_person.clear()
-    wrench = torch.cat(ep_wrench) if has_wrench else None
-    ep_wrench.clear()
-    contact = torch.cat(ep_contact) if has_contact else None
-    ep_contact.clear()
-    lift_ready = torch.cat(ep_lift_ready) if has_lift_ready else None
-    ep_lift_ready.clear()
-    progress = torch.cat(ep_progress)
-    actions = torch.cat(ep_actions)
+    lengths = [int(value) for value in counts.tolist()]
+    starts = [0]
+    for length in lengths:
+        starts.append(starts[-1] + length)
+
+    states = tabular[OBS_STATE].to(dtype=torch.float32)
+    env_states = tabular[OBS_ENV_STATE].to(dtype=torch.float32)
+    progress = tabular[PROGRESS_KEY].to(dtype=torch.float32).reshape(-1, 1)
+    actions = tabular[ACTION].to(dtype=torch.float32)
+    wrench = (
+        tabular[WRENCH_KEY].to(dtype=torch.float32).reshape(-1, 6)
+        if has_wrench
+        else None
+    )
+    contact = (
+        tabular[CONTACT_KEY].to(dtype=torch.float32).reshape(-1, 1)
+        if has_contact
+        else None
+    )
+    lift_ready = (
+        tabular[LIFT_READY_KEY].to(dtype=torch.float32).reshape(-1, 1)
+        if has_lift_ready
+        else None
+    )
+
+    image_tensors: dict[str, torch.Tensor] = {}
+    if has_third_person:
+        image_tensors[THIRD_PERSON_IMAGE_KEY] = torch.empty(
+            (total_rows, 3, image_size, image_size),
+            dtype=torch.uint8,
+        )
+    image_tensors[IMAGE_KEY] = torch.empty(
+        (total_rows, 3, image_size, image_size),
+        dtype=torch.uint8,
+    )
+
+    reader = ds._ensure_reader()
+    tolerance_s = float(reader._tolerance_s)
+    video_backend = reader._video_backend
+    timestamps = tabular["timestamp"].to(torch.float64)
+
+    def decode_segment(
+        video_key: str,
+        episode_index: int,
+        start: int,
+        stop: int,
+    ) -> tuple[str, int, int, torch.Tensor]:
+        if episode_index < 0 or episode_index >= len(ds.meta.episodes):
+            raise ValueError(f"Unknown episode index: {episode_index}")
+        episode = ds.meta.episodes[episode_index]
+        expected_length = int(episode["length"])
+        if stop - start != expected_length:
+            raise ValueError(
+                f"Episode {episode_index} has {stop - start} tabular rows, "
+                f"expected {expected_length}"
+            )
+        from_timestamp = float(
+            episode[f"videos/{video_key}/from_timestamp"]
+        )
+        query_timestamps = (
+            timestamps[start:stop] + from_timestamp
+        ).tolist()
+        video_path = root / ds.meta.get_video_file_path(
+            episode_index,
+            video_key,
+        )
+        frames = decode_video_frames(
+            video_path,
+            query_timestamps,
+            tolerance_s,
+            video_backend,
+            return_uint8=True,
+        )
+        if len(frames) != stop - start:
+            raise ValueError(
+                f"Decoded {len(frames)} frames for episode {episode_index}, "
+                f"expected {stop - start}"
+            )
+        if tuple(frames.shape[-2:]) != (image_size, image_size):
+            frames = (
+                F.interpolate(
+                    frames.float().unsqueeze(0),
+                    size=(image_size, image_size),
+                    mode="bilinear",
+                    align_corners=False,
+                )
+                .round()
+                .clamp(0.0, 255.0)
+                .to(torch.uint8)
+                .squeeze(0)
+            )
+        return video_key, start, stop, frames
+
+    tasks: list[tuple[str, int, int, int]] = []
+    for video_key in image_tensors:
+        for episode_index, start, stop in zip(
+            unique_episodes.tolist(),
+            starts[:-1],
+            starts[1:],
+            strict=True,
+        ):
+            tasks.append(
+                (video_key, int(episode_index), start, stop)
+            )
+
+    max_workers = min(32, max(2, os.cpu_count() or 2))
+    task_iterator = iter(tasks)
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        pending = {
+            pool.submit(
+                decode_segment,
+                video_key,
+                episode_index,
+                start,
+                stop,
+            )
+            for video_key, episode_index, start, stop in (
+                next(task_iterator) for _ in range(min(
+                    max_workers * 2,
+                    len(tasks),
+                ))
+            )
+        }
+        while pending:
+            completed, pending = wait(
+                pending,
+                return_when=FIRST_COMPLETED,
+            )
+            for future in completed:
+                video_key, start, stop, frames = future.result()
+                image_tensors[video_key][start:stop].copy_(frames)
+                try:
+                    next_task = next(task_iterator)
+                except StopIteration:
+                    continue
+                pending.add(pool.submit(decode_segment, *next_task))
+
+    images = image_tensors[IMAGE_KEY]
+    third_person_images = image_tensors.get(THIRD_PERSON_IMAGE_KEY)
 
     chunk_indices: list[list[int]] = []
     chunk_mask: list[list[bool]] = []
