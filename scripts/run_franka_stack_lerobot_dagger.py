@@ -65,6 +65,7 @@ from src.lerobot_stack_act import (
     raw_obs_to_policy_batch,
     scale_actions,
     train_bc,
+    train_progress_head,
     unscale_actions,
 )
 from src.lerobot_stack_eval import evaluate_policy, selection_score
@@ -86,6 +87,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--collect-episodes", type=int, default=32)
     parser.add_argument("--epochs-per-round", type=int, default=3)
     parser.add_argument("--dagger-repeat", type=int, default=4)
+    parser.add_argument(
+        "--progress-epochs-per-round",
+        type=int,
+        default=0,
+        help="retrain the visual progress head on demos plus DAgger samples",
+    )
+    parser.add_argument(
+        "--dagger-progress-repeat",
+        type=int,
+        default=16,
+        help="oversampling factor for hard closed-loop progress samples",
+    )
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--learning-rate", type=float, default=1e-4)
     parser.add_argument("--critical-weight", type=float, default=8.0)
@@ -1056,6 +1069,26 @@ def main() -> None:
             },
             args.output / f"dagger_round_{round_index + 1}.pt",
         )
+        progress_training_history = None
+        if args.progress_epochs_per_round > 0:
+            print(
+                f"retraining progress head for "
+                f"{args.progress_epochs_per_round} epochs with "
+                f"{dagger_samples.sample_count} hard closed-loop samples "
+                f"(repeat={args.dagger_progress_repeat})",
+                flush=True,
+            )
+            progress_head, progress_training_history = train_progress_head(
+                data,
+                use_env_state=progress_use_env_state,
+                device=device,
+                epochs=args.progress_epochs_per_round,
+                image_augment=image_augment_config,
+                dagger_samples=dagger_samples,
+                dagger_repeat=args.dagger_progress_repeat,
+                init_head=progress_head,
+            )
+            progress_head.eval()
         print(
             f"training {args.epochs_per_round} epochs on "
             f"{data.sample_count} demos + "
@@ -1137,6 +1170,7 @@ def main() -> None:
                 "corrections": corrections.sample_count,
                 "successes": successes.sample_count,
                 "rollouts": rollout_records,
+                "progress_training": progress_training_history,
                 "training": training_history,
                 "eval": eval_metrics,
                 "wall_time_s": time.perf_counter() - round_started,

@@ -113,7 +113,7 @@ uv run --offline \
   --project /Users/xingchenli/Documents/dev/lerobot-v0.7 \
   --with mujoco \
   python scripts/view_franka_stack_manual_ui.py \
-  --checkpoint results/franka/stack_force_mixed_1500/act_bc_mixed_1500_ft2/checkpoint.pt
+  --checkpoint results/franka/stack_force_mixed_1500/act_mixed_progress_hard_neg/checkpoint.pt
 ```
 
 默认打开 `http://127.0.0.1:7860`。页面输入范围：

@@ -75,18 +75,18 @@ data/franka/stack_force_mixed_1500
 
 ## 混合模型评估
 
-最终混合微调检查点：
+网页 UI 默认检查点（ft2 policy + 硬负 progress head）：
 
 ```text
-results/franka/stack_force_mixed_1500/act_bc_mixed_1500_ft2/checkpoint.pt
+results/franka/stack_force_mixed_1500/act_mixed_progress_hard_neg/checkpoint.pt
 ```
 
 评估结果：
 
 | 分布 | 局数 | 成功率 | 对齐抓取率 | progress MAE |
 | --- | ---: | ---: | ---: | ---: |
-| 宽随机工作空间，seed 4000–4099 | 100 | 64% | 98.4% | 0.0421 |
-| 原始固定槽位，seed 7000–7099 | 100 | 96% | 100% | 0.00623 |
+| 宽随机工作空间，seed 4000–4099 | 100 | 68% | 98.7% | 0.0209 |
+| 原始固定槽位，seed 7000–7099 | 100 | 96% | 99.0% | 0.00488 |
 
 用户截图中的具体手动布局也完成了全流程验证：
 
@@ -103,6 +103,24 @@ success     @ 804
 
 该模型配置中保存了 `randomize_positions=true` 和宽工作空间范围，但 ACT 输入
 没有显式颜色顺序字段。网页 UI 默认切换到这个混合模型。
+
+### Progress head 硬负校准
+
+ft2 的 policy 保持不变，使用一轮 64 条闭环 rollout 得到的 6624 个失败/成功
+状态增量微调 progress head；环境实际 `progress` 作为监督标签，DAgger 样本
+按 16 倍过采样。训练只更新 progress head，避免破坏已验证的放置策略。
+
+在截图对应布局上，最终：
+
+```text
+环境实际 progress = 0.300
+微调前视觉预测   ≈ 0.863
+微调后视觉预测   = 0.3007
+```
+
+同一 32 局宽随机评估中，成功率由 53.1% 提升到 62.5%，progress MAE 由
+0.0499 降到 0.0232。直接联合微调 policy 的试验把成功率降到 9.4%，已弃用，
+最终版本只保留硬负 progress head 更新与 ft2 policy。
 
 ## 代码
 

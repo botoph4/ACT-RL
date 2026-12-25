@@ -1509,6 +1509,9 @@ def train_progress_head(
     batch_size: int = 128,
     learning_rate: float = 1e-3,
     image_augment: ImageAugmentConfig | None = None,
+    dagger_samples: DaggerSamples | None = None,
+    dagger_repeat: int = 1,
+    init_head: WristProgressHead | None = None,
 ) -> tuple[WristProgressHead, list[float]]:
     use_third_person = data.third_person_images is not None
     head = WristProgressHead(
@@ -1516,6 +1519,8 @@ def train_progress_head(
         env_state_dim=int(data.env_states.shape[1]),
         use_third_person=use_third_person,
     ).to(device)
+    if init_head is not None:
+        head.load_state_dict(init_head.state_dict())
     optimizer = torch.optim.Adam(head.parameters(), lr=learning_rate)
     n = data.frame_count
     history: list[float] = []
@@ -1561,6 +1566,68 @@ def train_progress_head(
             mse_acc += float(mse.item()) * len(ids)
             bce_acc += float(bce.item()) * len(ids)
             count += len(ids)
+        if dagger_samples is not None and dagger_samples.sample_count > 0:
+            for _ in range(max(1, int(dagger_repeat))):
+                dagger_perm = torch.randperm(dagger_samples.sample_count)
+                for i in range(
+                    0,
+                    dagger_samples.sample_count,
+                    batch_size,
+                ):
+                    ids = dagger_perm[i : i + batch_size]
+                    images = (
+                        dagger_samples.images[ids]
+                        .to(device)
+                        .float()
+                        / 255.0
+                    )
+                    third_person_images = None
+                    if use_third_person:
+                        assert (
+                            dagger_samples.third_person_images
+                            is not None
+                        )
+                        third_person_images = (
+                            dagger_samples.third_person_images[ids]
+                            .to(device)
+                            .float()
+                            / 255.0
+                        )
+                    if image_augment is not None:
+                        images = augment_wrist_images(
+                            images,
+                            image_augment,
+                        )
+                        if third_person_images is not None:
+                            third_person_images = augment_wrist_images(
+                                third_person_images,
+                                image_augment,
+                            )
+                    raw_obs = {
+                        OBS_STATE: dagger_samples.states[ids].to(device),
+                        OBS_ENV_STATE: (
+                            dagger_samples.env_states[ids].to(device)
+                        ),
+                        IMAGE_KEY: images,
+                    }
+                    if third_person_images is not None:
+                        raw_obs[THIRD_PERSON_IMAGE_KEY] = (
+                            third_person_images
+                        )
+                    target = dagger_samples.progress[ids].to(device)
+                    pred = head(raw_obs)
+                    mse = F.mse_loss(pred, target)
+                    bce = F.binary_cross_entropy(
+                        pred.clamp(1e-5, 1 - 1e-5),
+                        target,
+                    )
+                    loss = mse + 0.1 * bce
+                    optimizer.zero_grad(set_to_none=True)
+                    loss.backward()
+                    optimizer.step()
+                    mse_acc += float(mse.item()) * len(ids)
+                    bce_acc += float(bce.item()) * len(ids)
+                    count += len(ids)
         history.append(mse_acc / max(1, count))
         print(
             f"progress epoch {epoch + 1}/{epochs}: "
